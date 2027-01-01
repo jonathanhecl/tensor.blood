@@ -1,0 +1,1178 @@
+/// NVIDIA CUDA Driver + cuBLAS backend for `TensorBackend` with embedded PTX kernels.
+///
+/// Loads `libcuda.so.1` and `libcublas.so.13` dynamically at runtime via `dlopen`/`dlsym`.
+/// Raw GPU weight allocations are cached up to `MAX_WEIGHT_CACHE_BYTES` (11.5 GB) so models
+/// slightly larger than VRAM stream excess tensors through a reusable scratch buffer.
+namespace tensor
+
+/// Linux dynamic-loading and indirect C-call surface for CUDA Driver + cuBLAS.
+@target(os: "linux")
+pub shareable extern service CudaFfi {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn copy_args(to: u64, @ptr from: [u64], size: u64) -> u64 = "memcpy";
+    @indirect fn nothing(f: u64) -> i32;
+    @indirect fn flags(f: u64, a: u32) -> i32;
+    @indirect fn number(f: u64, a: u64) -> i32;
+    @indirect fn create_handle(f: u64, mut out: u64) -> i32;
+    @indirect fn get_i32_of(f: u64, mut out: i32, a: i32) -> i32;
+    @indirect fn get_u64_of(f: u64, mut out: u64, a: i32) -> i32;
+    @indirect fn get_u64_for(f: u64, mut out: u64, a: u64) -> i32;
+    @indirect fn load_mod(f: u64, mut out: u64, @ptr text: [u8]) -> i32;
+    @indirect fn get_fn(f: u64, mut out: u64, module: u64, @ptr name: [u8]) -> i32;
+    @indirect fn dev_name(f: u64, @ptr mut out: [u8], size: i32, device: i32) -> i32;
+    @indirect fn htod_u8(f: u64, to: u64, @ptr d: [u8], size: u64) -> i32;
+    @indirect fn htod_f32(f: u64, to: u64, @ptr d: [f32], size: u64) -> i32;
+    @indirect fn dtoh_f32(f: u64, @ptr mut d: [f32], from: u64, size: u64) -> i32;
+    @indirect fn launch(
+        f: u64,
+        kernel: u64,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        bx: u32,
+        by: u32,
+        bz: u32,
+        shared: u32,
+        stream: u64,
+        args: u64,
+        extra: u64,
+    ) -> i32;
+    @indirect fn sgemm(
+        f: u64,
+        handle: u64,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        @ptr alpha: [f32],
+        a: u64,
+        lda: i32,
+        b: u64,
+        ldb: i32,
+        @ptr beta: [f32],
+        c: u64,
+        ldc: i32,
+    ) -> i32;
+    @indirect fn gemm_ex(
+        f: u64,
+        handle: u64,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        @ptr alpha: [f32],
+        a: u64,
+        atype: i32,
+        lda: i32,
+        b: u64,
+        btype: i32,
+        ldb: i32,
+        @ptr beta: [f32],
+        c: u64,
+        ctype: i32,
+        ldc: i32,
+        compute_type: i32,
+        algo: i32,
+    ) -> i32;
+}
+
+/// Cap on cached raw GPU weight bytes (11.5 GB) to leave headroom on a 16 GB GPU.
+pub const MAX_WEIGHT_CACHE_BYTES: u64 = 11_500_000_000
+
+const MOST_KERNEL_ARGS: u64 = 16
+const CUDA_R_32F: i32 = 0
+const CUDA_R_16BF: i32 = 14
+const CUBLAS_COMPUTE_32F: i32 = 68
+const CUBLAS_OP_N: i32 = 0
+const CUBLAS_OP_T: i32 = 1
+const CUBLAS_GEMM_DEFAULT: i32 = -1
+
+/// Embedded PTX kernels compiled by the CUDA driver at initialization.
+const PTX_KERNELS: str = """
+.version 7.0
+.target sm_70
+.address_size 64
+
+// Convert f32[n] -> bf16[n] with round-to-nearest-even and quiet NaN propagation.
+.visible .entry f32_to_bf16(
+    .param .u64 p_src,
+    .param .u64 p_dst,
+    .param .u32 p_n
+)
+{
+    .reg .pred %p<3>;
+    .reg .u16 %rs<2>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<5>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [p_n];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [p_src];
+    ld.param.u64 %rd1, [p_dst];
+    mul.wide.u32 %rd2, %r3, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.u32 %r5, [%rd3];
+
+    shr.u32 %r6, %r5, 23;
+    and.b32 %r6, %r6, 0xff;
+    setp.eq.u32 %p1, %r6, 0xff;
+    and.b32 %r7, %r5, 0x007fffff;
+    setp.ne.u32 %p2, %r7, 0;
+    and.pred %p1, %p1, %p2;
+    @%p1 bra IS_NAN;
+
+    shr.u32 %r8, %r5, 16;
+    and.b32 %r8, %r8, 1;
+    add.u32 %r8, %r8, 0x00007fff;
+    add.u32 %r9, %r5, %r8;
+    shr.u32 %r9, %r9, 16;
+    bra STORE;
+
+IS_NAN:
+    shr.u32 %r9, %r5, 16;
+    or.b32 %r9, %r9, 0x0040;
+
+STORE:
+    cvt.u16.u32 %rs0, %r9;
+    mul.wide.u32 %rd4, %r3, 2;
+    add.u64 %rd4, %rd1, %rd4;
+    st.global.u16 [%rd4], %rs0;
+
+DONE:
+    ret;
+}
+
+// Convert OCP f8_e4m3fn[n] * scale -> bf16[n] (matching safetensors.f8_e4m3_to_f32 exactly).
+.visible .entry f8_e4m3_to_bf16(
+    .param .u64 p_src,
+    .param .u64 p_dst,
+    .param .u32 p_n,
+    .param .f32 p_scale
+)
+{
+    .reg .pred %p<4>;
+    .reg .u16 %rs<2>;
+    .reg .u32 %r<12>;
+    .reg .f32 %f<4>;
+    .reg .u64 %rd<5>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [p_n];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [p_src];
+    ld.param.u64 %rd1, [p_dst];
+    ld.param.f32 %f0, [p_scale];
+    cvt.u64.u32 %rd2, %r3;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.u8 %r5, [%rd3];
+
+    and.b32 %r6, %r5, 0x7f;
+    setp.eq.u32 %p1, %r6, 0x7f;
+    @%p1 bra FP8_NAN;
+
+    and.b32 %r7, %r5, 0x80;
+    shl.b32 %r7, %r7, 24;
+    shl.b32 %r6, %r6, 20;
+    or.b32 %r6, %r6, %r7;
+    mov.b32 %f1, %r6;
+    mul.f32 %f1, %f1, 0f7B800000;
+    mul.f32 %f1, %f1, %f0;
+    mov.b32 %r8, %f1;
+
+    shr.u32 %r9, %r8, 23;
+    and.b32 %r9, %r9, 0xff;
+    setp.eq.u32 %p2, %r9, 0xff;
+    and.b32 %r10, %r8, 0x007fffff;
+    setp.ne.u32 %p3, %r10, 0;
+    and.pred %p2, %p2, %p3;
+    @%p2 bra BF16_NAN;
+
+    shr.u32 %r11, %r8, 16;
+    and.b32 %r11, %r11, 1;
+    add.u32 %r11, %r11, 0x00007fff;
+    add.u32 %r8, %r8, %r11;
+    shr.u32 %r8, %r8, 16;
+    bra STORE;
+
+FP8_NAN:
+    mov.u32 %r8, 0x7fc0;
+    bra STORE;
+
+BF16_NAN:
+    shr.u32 %r8, %r8, 16;
+    or.b32 %r8, %r8, 0x0040;
+
+STORE:
+    cvt.u16.u32 %rs0, %r8;
+    mul.wide.u32 %rd4, %r3, 2;
+    add.u64 %rd4, %rd1, %rd4;
+    st.global.u16 [%rd4], %rs0;
+
+DONE:
+    ret;
+}
+
+// Broadcast bias[n] across out[m, n].
+.visible .entry add_bias_f32(
+    .param .u64 p_out,
+    .param .u64 p_bias,
+    .param .u32 p_m,
+    .param .u32 p_n
+)
+{
+    .reg .pred %p<1>;
+    .reg .u32 %r<8>;
+    .reg .f32 %f<3>;
+    .reg .u64 %rd<5>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [p_m];
+    ld.param.u32 %r5, [p_n];
+    mul.lo.u32 %r6, %r4, %r5;
+    setp.ge.u32 %p0, %r3, %r6;
+    @%p0 bra DONE;
+
+    rem.u32 %r7, %r3, %r5;
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_bias];
+    mul.wide.u32 %rd2, %r3, 4;
+    add.u64 %rd2, %rd0, %rd2;
+    mul.wide.u32 %rd3, %r7, 4;
+    add.u64 %rd3, %rd1, %rd3;
+    ld.global.f32 %f0, [%rd2];
+    ld.global.f32 %f1, [%rd3];
+    add.f32 %f2, %f0, %f1;
+    st.global.f32 [%rd2], %f2;
+
+DONE:
+    ret;
+}
+
+// Flash-style online-softmax attention for head_dim=128.
+// Grid: (seq_len, n_heads, 1), Block: (32, 1, 1) (1 warp per query position and head).
+.visible .entry flash_attn_128(
+    .param .u64 p_q,
+    .param .u64 p_k,
+    .param .u64 p_v,
+    .param .u64 p_mask,
+    .param .u64 p_gate,
+    .param .u64 p_out,
+    .param .u32 p_seq,
+    .param .u32 p_nh,
+    .param .u32 p_nkvh,
+    .param .u32 p_causal,
+    .param .u32 p_has_mask,
+    .param .u32 p_has_gate
+)
+{
+    .reg .pred %p<10>;
+    .reg .u32 %lane, %qi, %hi, %seq, %nh, %nkvh, %causal, %has_mask, %has_gate;
+    .reg .u32 %group, %kvh, %q_dim, %kv_dim, %limit, %ki, %mv, %q_elem, %k_elem;
+    .reg .u64 %pq, %pk, %pv, %pmask, %pgate, %pout, %off, %addr;
+    .reg .f32 %q0, %q1, %q2, %q3;
+    .reg .f32 %k0, %k1, %k2, %k3;
+    .reg .f32 %v0, %v1, %v2, %v3;
+    .reg .f32 %o0, %o1, %o2, %o3;
+    .reg .f32 %g0, %g1, %g2, %g3;
+    .reg .f32 %dot, %sh, %score, %m_val, %new_m, %alpha, %pval, %l_val, %inv_l, %tmp;
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %qi, %ctaid.x;
+    mov.u32 %hi, %ctaid.y;
+
+    ld.param.u64 %pq, [p_q];
+    ld.param.u64 %pk, [p_k];
+    ld.param.u64 %pv, [p_v];
+    ld.param.u64 %pmask, [p_mask];
+    ld.param.u64 %pgate, [p_gate];
+    ld.param.u64 %pout, [p_out];
+    ld.param.u32 %seq, [p_seq];
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkvh, [p_nkvh];
+    ld.param.u32 %causal, [p_causal];
+    ld.param.u32 %has_mask, [p_has_mask];
+    ld.param.u32 %has_gate, [p_has_gate];
+
+    shl.b32 %q_dim, %nh, 7;
+    shl.b32 %kv_dim, %nkvh, 7;
+    div.u32 %group, %nh, %nkvh;
+    div.u32 %kvh, %hi, %group;
+
+    // q_elem = qi * q_dim + hi * 128 + lane * 4
+    mul.lo.u32 %q_elem, %qi, %q_dim;
+    mad.lo.u32 %q_elem, %hi, 128, %q_elem;
+    mad.lo.u32 %q_elem, %lane, 4, %q_elem;
+    mul.wide.u32 %off, %q_elem, 4;
+
+    setp.eq.u32 %p0, %has_mask, 0;
+    @%p0 bra CHECK_Q_DONE;
+    cvt.u64.u32 %addr, %qi;
+    add.u64 %addr, %pmask, %addr;
+    ld.global.u8 %mv, [%addr];
+    setp.eq.u32 %p1, %mv, 0;
+    @%p1 bra ZERO_OUT;
+CHECK_Q_DONE:
+
+    add.u64 %addr, %pq, %off;
+    ld.global.f32 %q0, [%addr + 0];
+    ld.global.f32 %q1, [%addr + 4];
+    ld.global.f32 %q2, [%addr + 8];
+    ld.global.f32 %q3, [%addr + 12];
+
+    mov.f32 %o0, 0.0;
+    mov.f32 %o1, 0.0;
+    mov.f32 %o2, 0.0;
+    mov.f32 %o3, 0.0;
+    mov.f32 %l_val, 0.0;
+    mov.b32 %m_val, 0xff800000;
+
+    setp.ne.u32 %p2, %causal, 0;
+    add.u32 %limit, %qi, 1;
+    selp.u32 %limit, %limit, %seq, %p2;
+
+    mov.u32 %ki, 0;
+LOOP_K:
+    setp.ge.u32 %p3, %ki, %limit;
+    @%p3 bra LOOP_END;
+
+    setp.eq.u32 %p4, %has_mask, 0;
+    @%p4 bra K_VALID;
+    cvt.u64.u32 %addr, %ki;
+    add.u64 %addr, %pmask, %addr;
+    ld.global.u8 %mv, [%addr];
+    setp.eq.u32 %p5, %mv, 0;
+    @%p5 bra K_NEXT;
+K_VALID:
+
+    mul.lo.u32 %k_elem, %ki, %kv_dim;
+    mad.lo.u32 %k_elem, %kvh, 128, %k_elem;
+    mad.lo.u32 %k_elem, %lane, 4, %k_elem;
+    mul.wide.u32 %addr, %k_elem, 4;
+    add.u64 %addr, %pk, %addr;
+    ld.global.f32 %k0, [%addr + 0];
+    ld.global.f32 %k1, [%addr + 4];
+    ld.global.f32 %k2, [%addr + 8];
+    ld.global.f32 %k3, [%addr + 12];
+
+    mul.f32 %dot, %q0, %k0;
+    fma.rn.f32 %dot, %q1, %k1, %dot;
+    fma.rn.f32 %dot, %q2, %k2, %dot;
+    fma.rn.f32 %dot, %q3, %k3, %dot;
+
+    shfl.sync.bfly.b32 %sh, %dot, 16, 31, 0xffffffff;
+    add.f32 %dot, %dot, %sh;
+    shfl.sync.bfly.b32 %sh, %dot, 8, 31, 0xffffffff;
+    add.f32 %dot, %dot, %sh;
+    shfl.sync.bfly.b32 %sh, %dot, 4, 31, 0xffffffff;
+    add.f32 %dot, %dot, %sh;
+    shfl.sync.bfly.b32 %sh, %dot, 2, 31, 0xffffffff;
+    add.f32 %dot, %dot, %sh;
+    shfl.sync.bfly.b32 %sh, %dot, 1, 31, 0xffffffff;
+    add.f32 %dot, %dot, %sh;
+
+    // scale_log2e = (1 / sqrt(128)) * log2(e) = 0.1275174208
+    mul.f32 %score, %dot, 0f3E02943C;
+
+    max.f32 %new_m, %m_val, %score;
+    setp.lt.f32 %p6, %m_val, 0fF0000000;
+    @%p6 bra FIRST_M;
+    sub.f32 %tmp, %m_val, %new_m;
+    ex2.approx.f32 %alpha, %tmp;
+    bra ALPHA_DONE;
+FIRST_M:
+    mov.f32 %alpha, 0.0;
+ALPHA_DONE:
+    sub.f32 %tmp, %score, %new_m;
+    ex2.approx.f32 %pval, %tmp;
+    fma.rn.f32 %l_val, %l_val, %alpha, %pval;
+
+    mul.wide.u32 %addr, %k_elem, 4;
+    add.u64 %addr, %pv, %addr;
+    ld.global.f32 %v0, [%addr + 0];
+    ld.global.f32 %v1, [%addr + 4];
+    ld.global.f32 %v2, [%addr + 8];
+    ld.global.f32 %v3, [%addr + 12];
+
+    mul.f32 %o0, %o0, %alpha;
+    fma.rn.f32 %o0, %pval, %v0, %o0;
+    mul.f32 %o1, %o1, %alpha;
+    fma.rn.f32 %o1, %pval, %v1, %o1;
+    mul.f32 %o2, %o2, %alpha;
+    fma.rn.f32 %o2, %pval, %v2, %o2;
+    mul.f32 %o3, %o3, %alpha;
+    fma.rn.f32 %o3, %pval, %v3, %o3;
+
+    mov.f32 %m_val, %new_m;
+
+K_NEXT:
+    add.u32 %ki, %ki, 1;
+    bra LOOP_K;
+
+LOOP_END:
+    setp.gt.f32 %p7, %l_val, 0.0;
+    selp.f32 %inv_l, 1.0, 0.0, %p7;
+    @%p7 rcp.rn.f32 %inv_l, %l_val;
+    mul.f32 %o0, %o0, %inv_l;
+    mul.f32 %o1, %o1, %inv_l;
+    mul.f32 %o2, %o2, %inv_l;
+    mul.f32 %o3, %o3, %inv_l;
+
+    setp.eq.u32 %p8, %has_gate, 0;
+    @%p8 bra STORE_OUT;
+    add.u64 %addr, %pgate, %off;
+    ld.global.f32 %g0, [%addr + 0];
+    ld.global.f32 %g1, [%addr + 4];
+    ld.global.f32 %g2, [%addr + 8];
+    ld.global.f32 %g3, [%addr + 12];
+
+    mul.f32 %tmp, %g0, 0fBFB8AA3B;
+    ex2.approx.f32 %tmp, %tmp;
+    add.f32 %tmp, %tmp, 1.0;
+    rcp.rn.f32 %tmp, %tmp;
+    mul.f32 %o0, %o0, %tmp;
+
+    mul.f32 %tmp, %g1, 0fBFB8AA3B;
+    ex2.approx.f32 %tmp, %tmp;
+    add.f32 %tmp, %tmp, 1.0;
+    rcp.rn.f32 %tmp, %tmp;
+    mul.f32 %o1, %o1, %tmp;
+
+    mul.f32 %tmp, %g2, 0fBFB8AA3B;
+    ex2.approx.f32 %tmp, %tmp;
+    add.f32 %tmp, %tmp, 1.0;
+    rcp.rn.f32 %tmp, %tmp;
+    mul.f32 %o2, %o2, %tmp;
+
+    mul.f32 %tmp, %g3, 0fBFB8AA3B;
+    ex2.approx.f32 %tmp, %tmp;
+    add.f32 %tmp, %tmp, 1.0;
+    rcp.rn.f32 %tmp, %tmp;
+    mul.f32 %o3, %o3, %tmp;
+
+STORE_OUT:
+    add.u64 %addr, %pout, %off;
+    st.global.f32 [%addr + 0], %o0;
+    st.global.f32 [%addr + 4], %o1;
+    st.global.f32 [%addr + 8], %o2;
+    st.global.f32 [%addr + 12], %o3;
+    ret;
+
+ZERO_OUT:
+    add.u64 %addr, %pout, %off;
+    st.global.f32 [%addr + 0], 0.0;
+    st.global.f32 [%addr + 4], 0.0;
+    st.global.f32 [%addr + 8], 0.0;
+    st.global.f32 [%addr + 12], 0.0;
+    ret;
+}
+"""
+
+@derive(Copy)
+priv struct CachedWeight {
+    ptr: u64,
+    bytes: u64,
+}
+
+/// Thread-safe GPU weight/scratch cache state passed to `CudaCublas`.
+pub struct GpuCache {
+    weights: Map<str, CachedWeight>,
+    cached_bytes: u64,
+    scratch_a: u64,
+    scratch_a_bytes: u64,
+    scratch_b: u64,
+    scratch_b_bytes: u64,
+    scratch_c: u64,
+    scratch_c_bytes: u64,
+    scratch_w: u64,
+    scratch_w_bytes: u64,
+    scratch_bf16: u64,
+    scratch_bf16_bytes: u64,
+    scratch_bias: u64,
+    scratch_bias_bytes: u64,
+    scratch_mask: u64,
+    scratch_mask_bytes: u64,
+    scratch_gate: u64,
+    scratch_gate_bytes: u64,
+}
+
+priv fn GpuCache.new() -> GpuCache {
+    GpuCache {
+        weights: Map.new(),
+        cached_bytes: 0,
+        scratch_a: 0,
+        scratch_a_bytes: 0,
+        scratch_b: 0,
+        scratch_b_bytes: 0,
+        scratch_c: 0,
+        scratch_c_bytes: 0,
+        scratch_w: 0,
+        scratch_w_bytes: 0,
+        scratch_bf16: 0,
+        scratch_bf16_bytes: 0,
+        scratch_bias: 0,
+        scratch_bias_bytes: 0,
+        scratch_mask: 0,
+        scratch_mask_bytes: 0,
+        scratch_gate: 0,
+        scratch_gate_bytes: 0,
+    }
+}
+
+/// Active CUDA driver context, cuBLAS handle, and PTX kernel handles (immutable after `open`).
+pub struct CudaContext {
+    pub device_name: str,
+    pub total_memory: u64,
+    priv context: u64,
+    priv set_context: u64,
+    priv mem_alloc: u64,
+    priv mem_free: u64,
+    priv mem_free_host: u64,
+    priv htod: u64,
+    priv dtoh: u64,
+    priv launch: u64,
+    priv sync: u64,
+    priv args_mem: u64,
+    priv cublas_handle: u64,
+    priv cublas_destroy: u64,
+    priv cublas_sgemm: u64,
+    priv cublas_gemm_ex: u64,
+    priv k_f32_to_bf16: u64,
+    priv k_f8_to_bf16: u64,
+    priv k_add_bias: u64,
+    priv k_flash_attn: u64,
+}
+
+priv fn check_cu(what: str, code: i32) fails { TensorError } {
+    if code != 0 {
+        fail TensorError { message: "$what failed with code $code" }
+    }
+}
+
+priv fn find_sym(lib: u64, name: std.ffi.CStr, label: str) -> u64 needs { CudaFfi } fails { TensorError } {
+    let f = CudaFfi.dlsym(lib, name)
+    if f == 0 {
+        fail TensorError { message: "CUDA symbol not found: $label" }
+    }
+    f
+}
+
+priv fn load_kernel(find_fn: u64, module: u64, name: std.ffi.CStr, label: str) -> u64 needs { CudaFfi } fails { TensorError } {
+    let k: u64 = 0
+    // Pass static CStr bytes copied into a null-terminated Vec<u8> via label.
+    let bytes = std.bytes.of_str(label)
+    bytes.push(0u8)
+    let _ = name
+    check_cu("cuModuleGetFunction($label)", CudaFfi.get_fn(find_fn, mut k, module, bytes))?
+    k
+}
+
+/// Initializes CUDA device 0, creates a cuBLAS handle, and JIT-loads the PTX kernels.
+pub fn CudaContext.open() -> CudaContext needs { CudaFfi } fails { TensorError } {
+    let cu = CudaFfi.dlopen(c"libcuda.so.1", 2)
+    if cu == 0 {
+        fail TensorError { message: "libcuda.so.1 not found" }
+    }
+    let blas_lib = CudaFfi.dlopen(c"libcublas.so.13", 2)
+    if blas_lib == 0 {
+        blas_lib = CudaFfi.dlopen(c"/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.13", 2)
+    }
+    if blas_lib == 0 {
+        fail TensorError { message: "libcublas.so.13 not found" }
+    }
+
+    check_cu("cuInit", CudaFfi.flags(find_sym(cu, c"cuInit", "cuInit")?, 0))?
+    let dev: i32 = 0
+    check_cu("cuDeviceGet", CudaFfi.get_i32_of(find_sym(cu, c"cuDeviceGet", "cuDeviceGet")?, mut dev, 0))?
+    let name_buf = Vec.filled(256, 0u8)
+    check_cu("cuDeviceGetName", CudaFfi.dev_name(find_sym(cu, c"cuDeviceGetName", "cuDeviceGetName")?, mut name_buf, 256, dev))?
+    let total_memory: u64 = 0
+    check_cu("cuDeviceTotalMem_v2", CudaFfi.get_u64_of(find_sym(cu, c"cuDeviceTotalMem_v2", "cuDeviceTotalMem_v2")?, mut total_memory, dev))?
+
+    let context: u64 = 0
+    check_cu("cuDevicePrimaryCtxRetain", CudaFfi.get_u64_of(find_sym(cu, c"cuDevicePrimaryCtxRetain", "cuDevicePrimaryCtxRetain")?, mut context, dev))?
+    let set_context = find_sym(cu, c"cuCtxSetCurrent", "cuCtxSetCurrent")?
+    check_cu("cuCtxSetCurrent", CudaFfi.number(set_context, context))?
+
+    let ptx_bytes = std.bytes.of_str(PTX_KERNELS)
+    ptx_bytes.push(0u8)
+    let module: u64 = 0
+    check_cu("cuModuleLoadData", CudaFfi.load_mod(find_sym(cu, c"cuModuleLoadData", "cuModuleLoadData")?, mut module, ptx_bytes))?
+    let get_fn_sym = find_sym(cu, c"cuModuleGetFunction", "cuModuleGetFunction")?
+
+    let k_f32_to_bf16 = load_kernel(get_fn_sym, module, c"f32_to_bf16", "f32_to_bf16")?
+    let k_f8_to_bf16 = load_kernel(get_fn_sym, module, c"f8_e4m3_to_bf16", "f8_e4m3_to_bf16")?
+    let k_add_bias = load_kernel(get_fn_sym, module, c"add_bias_f32", "add_bias_f32")?
+    let k_flash_attn = load_kernel(get_fn_sym, module, c"flash_attn_128", "flash_attn_128")?
+
+    let args_mem: u64 = 0
+    check_cu("cuMemAllocHost_v2", CudaFfi.get_u64_for(find_sym(cu, c"cuMemAllocHost_v2", "cuMemAllocHost_v2")?, mut args_mem, MOST_KERNEL_ARGS * 16))?
+    let ptrs: Vec<u64> = []
+    for i in 0..MOST_KERNEL_ARGS {
+        ptrs.push(args_mem + i * 8)
+    }
+    let _ = CudaFfi.copy_args(args_mem + MOST_KERNEL_ARGS * 8, ptrs, MOST_KERNEL_ARGS * 8)
+
+    let cublas_handle: u64 = 0
+    check_cu("cublasCreate_v2", CudaFfi.create_handle(find_sym(blas_lib, c"cublasCreate_v2", "cublasCreate_v2")?, mut cublas_handle))?
+
+    let name_end = std.bytes.find_byte(name_buf, 0, name_buf.len(), 0)
+    CudaContext {
+        device_name: std.text.from_utf8_lossy(name_buf[..name_end]),
+        total_memory,
+        context,
+        set_context,
+        mem_alloc: find_sym(cu, c"cuMemAlloc_v2", "cuMemAlloc_v2")?,
+        mem_free: find_sym(cu, c"cuMemFree_v2", "cuMemFree_v2")?,
+        mem_free_host: find_sym(cu, c"cuMemFreeHost", "cuMemFreeHost")?,
+        htod: find_sym(cu, c"cuMemcpyHtoD_v2", "cuMemcpyHtoD_v2")?,
+        dtoh: find_sym(cu, c"cuMemcpyDtoH_v2", "cuMemcpyDtoH_v2")?,
+        launch: find_sym(cu, c"cuLaunchKernel", "cuLaunchKernel")?,
+        sync: find_sym(cu, c"cuCtxSynchronize", "cuCtxSynchronize")?,
+        args_mem,
+        cublas_handle,
+        cublas_destroy: find_sym(blas_lib, c"cublasDestroy_v2", "cublasDestroy_v2")?,
+        cublas_sgemm: find_sym(blas_lib, c"cublasSgemm_v2", "cublasSgemm_v2")?,
+        cublas_gemm_ex: find_sym(blas_lib, c"cublasGemmEx", "cublasGemmEx")?,
+        k_f32_to_bf16,
+        k_f8_to_bf16,
+        k_add_bias,
+        k_flash_attn,
+    }
+}
+
+priv fn CudaContext.ensure_buf(ctx: CudaContext, ptr: u64, cap: u64, need: u64) -> (u64, u64) needs { CudaFfi } fails { TensorError } {
+    if need == 0 {
+        return (ptr, cap)
+    }
+    if cap >= need && ptr != 0 {
+        return (ptr, cap)
+    }
+    if ptr != 0 {
+        let _ = CudaFfi.number(ctx.mem_free, ptr)
+    }
+    let next_ptr: u64 = 0
+    check_cu("cuMemAlloc_v2($need)", CudaFfi.get_u64_for(ctx.mem_alloc, mut next_ptr, need))?
+    (next_ptr, need)
+}
+
+priv fn CudaContext.launch_kernel(
+    ctx: CudaContext,
+    kernel: u64,
+    gx: u32,
+    gy: u32,
+    bx: u32,
+    args: [u64],
+) needs { CudaFfi } fails { TensorError } {
+    if args.len() > MOST_KERNEL_ARGS {
+        fail TensorError { message: "too many kernel arguments" }
+    }
+    let _ = CudaFfi.copy_args(ctx.args_mem, args, args.len() * 8)
+    check_cu(
+        "cuLaunchKernel",
+        CudaFfi.launch(ctx.launch, kernel, gx, gy, 1, bx, 1, 1, 0, 0, ctx.args_mem + MOST_KERNEL_ARGS * 8, 0),
+    )?
+}
+
+priv fn CudaContext.free_all(ctx: CudaContext, move c: GpuCache) needs { CudaFfi } {
+    let _ = CudaFfi.number(ctx.set_context, ctx.context)
+    let keys = c.weights.keys_view()
+    for k in keys {
+        if c.weights.lookup(k) is .Some(cw) {
+            if cw.ptr != 0 {
+                let _ = CudaFfi.number(ctx.mem_free, cw.ptr)
+            }
+        }
+    }
+    let ptrs: [u64; 8] = [
+        c.scratch_a,
+        c.scratch_b,
+        c.scratch_c,
+        c.scratch_w,
+        c.scratch_bf16,
+        c.scratch_bias,
+        c.scratch_mask,
+        c.scratch_gate,
+    ]
+    for p in ptrs {
+        if p != 0 {
+            let _ = CudaFfi.number(ctx.mem_free, p)
+        }
+    }
+}
+
+/// Creates a fresh empty GPU weight/scratch cache for use with `CudaCublas`.
+pub fn CudaContext.new_cache() -> std.sync.Shared<std.sync.Mutex<Option<GpuCache>>> {
+    std.sync.Shared.new_mutex(.Some(GpuCache.new()))
+}
+
+/// Releases all cached GPU buffers, the cuBLAS handle, pinned arg memory, and the cache handle.
+pub fn CudaContext.close(ctx: CudaContext, move cache: std.sync.Shared<std.sync.Mutex<Option<GpuCache>>>) needs { CudaFfi } {
+    let c = cache.with_mutex { mut slot =>
+        let taken = std.mem.replace(mut slot, .None)
+        match taken {
+            .Some(gc) => gc,
+            .None => GpuCache.new(),
+        }
+    }
+    ctx.free_all(move c)
+    let _ = CudaFfi.number(ctx.set_context, ctx.context)
+    let _ = CudaFfi.number(ctx.cublas_destroy, ctx.cublas_handle)
+    let _ = CudaFfi.number(ctx.mem_free_host, ctx.args_mem)
+    std.sync.Shared.release_mutex(move cache)
+}
+
+/// `TensorBackend` layer backed by NVIDIA CUDA driver PTX kernels and cuBLAS.
+pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Option<GpuCache>>>): TensorBackend needs { CudaFfi } {
+    fn linear(x: [f32], m: u64, k: u64, w: WeightSpec, w_raw: [u8], bias: Option<[f32]>) -> Vec<f32> fails { TensorError } {
+        let n = w.out_features
+        if x.len() != m * k || k != w.in_features {
+            fail TensorError { message: "cuda linear shape mismatch: x=[$m, $k], w=[$n, ${w.in_features}]" }
+        }
+        let out = Vec.filled(m * n, 0.0f32)
+        if m == 0 || n == 0 || k == 0 {
+            return out
+        }
+        let w_elem_bytes: u64 = w.dtype.size()
+        let w_bytes = n * k * w_elem_bytes
+        if w_raw.len() != w_bytes {
+            fail TensorError { message: "cuda linear raw byte mismatch for '${w.key}': expected $w_bytes, got ${w_raw.len()}" }
+        }
+
+        check_cu("cuCtxSetCurrent", CudaFfi.number(ctx.set_context, ctx.context))?
+        let c = cache.with_mutex { mut slot =>
+            let taken = std.mem.replace(mut slot, .None)
+            match taken {
+                .Some(gc) => gc,
+                .None => GpuCache.new(),
+            }
+        }
+
+        // Ensure or fetch raw weight buffer on GPU, respecting the 11.5 GB cache cap.
+        let w_dev: u64 = 0
+        if c.weights.lookup(w.key) is .Some(cw) {
+            w_dev = cw.ptr
+        } else if !w.key.is_empty() && c.cached_bytes + w_bytes <= MAX_WEIGHT_CACHE_BYTES {
+            let p: u64 = 0
+            let alloc_res = try {
+                check_cu("cuMemAlloc_v2(weight)", CudaFfi.get_u64_for(ctx.mem_alloc, mut p, w_bytes))?
+                check_cu("cuMemcpyHtoD_v2(weight)", CudaFfi.htod_u8(ctx.htod, p, w_raw, w_bytes))?
+                true
+            } catch {
+                TensorError { .. } => false,
+            }
+            if alloc_res {
+                c.weights.insert(w.key.clone(), CachedWeight { ptr: p, bytes: w_bytes })
+                c.cached_bytes += w_bytes
+                w_dev = p
+            } else {
+                if p != 0 {
+                    let _ = CudaFfi.number(ctx.mem_free, p)
+                }
+                let sp = ctx.ensure_buf(c.scratch_w, c.scratch_w_bytes, w_bytes) catch {
+                    e => {
+                        cache.with_mutex { mut slot =>
+            let _ = std.mem.replace(mut slot, .Some(move c))
+        }
+                        fail e
+                    },
+                }
+                c.scratch_w = sp.0
+                c.scratch_w_bytes = sp.1
+                let up_err: Option<TensorError> = try {
+                    check_cu("cuMemcpyHtoD_v2(scratch_w)", CudaFfi.htod_u8(ctx.htod, c.scratch_w, w_raw, w_bytes))?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if up_err is .Some(e) {
+                    cache.with_mutex { mut slot =>
+            let _ = std.mem.replace(mut slot, .Some(move c))
+        }
+                    fail e
+                }
+                w_dev = c.scratch_w
+            }
+        } else {
+            let sp = ctx.ensure_buf(c.scratch_w, c.scratch_w_bytes, w_bytes) catch {
+                e => {
+                    cache.with_mutex { mut slot =>
+            let _ = std.mem.replace(mut slot, .Some(move c))
+        }
+                    fail e
+                },
+            }
+            c.scratch_w = sp.0
+            c.scratch_w_bytes = sp.1
+            let up_err: Option<TensorError> = try {
+                check_cu("cuMemcpyHtoD_v2(scratch_w)", CudaFfi.htod_u8(ctx.htod, c.scratch_w, w_raw, w_bytes))?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if up_err is .Some(e) {
+                cache.with_mutex { mut slot =>
+            let _ = std.mem.replace(mut slot, .Some(move c))
+        }
+                fail e
+            }
+            w_dev = c.scratch_w
+        }
+
+        let x_bytes = m * k * 4
+        let c_bytes = m * n * 4
+        let run_err: Option<TensorError> = try {
+            let sa = ctx.ensure_buf(c.scratch_a, c.scratch_a_bytes, x_bytes)?
+            c.scratch_a = sa.0
+            c.scratch_a_bytes = sa.1
+            let sc = ctx.ensure_buf(c.scratch_c, c.scratch_c_bytes, c_bytes)?
+            c.scratch_c = sc.0
+            c.scratch_c_bytes = sc.1
+            check_cu("htod(x)", CudaFfi.htod_f32(ctx.htod, c.scratch_a, x, x_bytes))?
+
+            let alpha: [f32; 1] = [1.0]
+            let beta: [f32; 1] = [0.0]
+
+            match w.dtype {
+                .F32 => {
+                    check_cu(
+                        "cublasSgemm_v2",
+                        CudaFfi.sgemm(
+                            ctx.cublas_sgemm,
+                            ctx.cublas_handle,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            n.to_i32(),
+                            m.to_i32(),
+                            k.to_i32(),
+                            alpha,
+                            w_dev,
+                            k.to_i32(),
+                            c.scratch_a,
+                            k.to_i32(),
+                            beta,
+                            c.scratch_c,
+                            n.to_i32(),
+                        ),
+                    )?
+                },
+                .BF16 => {
+                    let x_bf16_bytes = m * k * 2
+                    let sb = ctx.ensure_buf(c.scratch_b, c.scratch_b_bytes, x_bf16_bytes)?
+                    c.scratch_b = sb.0
+                    c.scratch_b_bytes = sb.1
+                    let x_numel = (m * k).to_u32()
+                    let grid = (x_numel + 255) / 256
+                    let kargs: [u64; 3] = [c.scratch_a, c.scratch_b, x_numel.to_u64()]
+                    ctx.launch_kernel(ctx.k_f32_to_bf16, grid, 1, 256, kargs)?
+                    check_cu(
+                        "cublasGemmEx(BF16)",
+                        CudaFfi.gemm_ex(
+                            ctx.cublas_gemm_ex,
+                            ctx.cublas_handle,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            n.to_i32(),
+                            m.to_i32(),
+                            k.to_i32(),
+                            alpha,
+                            w_dev,
+                            CUDA_R_16BF,
+                            k.to_i32(),
+                            c.scratch_b,
+                            CUDA_R_16BF,
+                            k.to_i32(),
+                            beta,
+                            c.scratch_c,
+                            CUDA_R_32F,
+                            n.to_i32(),
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT,
+                        ),
+                    )?
+                },
+                .F8E4M3 => {
+                    let x_bf16_bytes = m * k * 2
+                    let w_bf16_bytes = n * k * 2
+                    let sb = ctx.ensure_buf(c.scratch_b, c.scratch_b_bytes, x_bf16_bytes)?
+                    c.scratch_b = sb.0
+                    c.scratch_b_bytes = sb.1
+                    let swb = ctx.ensure_buf(c.scratch_bf16, c.scratch_bf16_bytes, w_bf16_bytes)?
+                    c.scratch_bf16 = swb.0
+                    c.scratch_bf16_bytes = swb.1
+
+                    let x_numel = (m * k).to_u32()
+                    let x_grid = (x_numel + 255) / 256
+                    let xargs: [u64; 3] = [c.scratch_a, c.scratch_b, x_numel.to_u64()]
+                    ctx.launch_kernel(ctx.k_f32_to_bf16, x_grid, 1, 256, xargs)?
+
+                    let w_numel = (n * k).to_u32()
+                    let w_grid = (w_numel + 255) / 256
+                    let wargs: [u64; 4] = [w_dev, c.scratch_bf16, w_numel.to_u64(), w.scale.to_bits().to_u64()]
+                    ctx.launch_kernel(ctx.k_f8_to_bf16, w_grid, 1, 256, wargs)?
+
+                    check_cu(
+                        "cublasGemmEx(FP8->BF16)",
+                        CudaFfi.gemm_ex(
+                            ctx.cublas_gemm_ex,
+                            ctx.cublas_handle,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            n.to_i32(),
+                            m.to_i32(),
+                            k.to_i32(),
+                            alpha,
+                            c.scratch_bf16,
+                            CUDA_R_16BF,
+                            k.to_i32(),
+                            c.scratch_b,
+                            CUDA_R_16BF,
+                            k.to_i32(),
+                            beta,
+                            c.scratch_c,
+                            CUDA_R_32F,
+                            n.to_i32(),
+                            CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT,
+                        ),
+                    )?
+                },
+                _ => fail TensorError { message: "unsupported CUDA weight dtype ${w.dtype.name()}" },
+            }
+
+            if bias is .Some(bv) {
+                if bv.len() != n {
+                    fail TensorError { message: "cuda linear bias mismatch: expected $n, got ${bv.len()}" }
+                }
+                let b_bytes = n * 4
+                let sbs = ctx.ensure_buf(c.scratch_bias, c.scratch_bias_bytes, b_bytes)?
+                c.scratch_bias = sbs.0
+                c.scratch_bias_bytes = sbs.1
+                check_cu("htod(bias)", CudaFfi.htod_f32(ctx.htod, c.scratch_bias, bv, b_bytes))?
+                let total = (m * n).to_u32()
+                let grid = (total + 255) / 256
+                let bargs: [u64; 4] = [c.scratch_c, c.scratch_bias, m.to_u32().to_u64(), n.to_u32().to_u64()]
+                ctx.launch_kernel(ctx.k_add_bias, grid, 1, 256, bargs)?
+            }
+
+            check_cu("cuCtxSynchronize", CudaFfi.nothing(ctx.sync))?
+            check_cu("dtoh(out)", CudaFfi.dtoh_f32(ctx.dtoh, mut out, c.scratch_c, c_bytes))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        cache.with_mutex { mut slot =>
+            let _ = std.mem.replace(mut slot, .Some(move c))
+        }
+        if run_err is .Some(e) {
+            fail e
+        }
+        out
+    }
+
+    fn matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fails { TensorError } {
+        if a.len() != m * k || b.len() != n * k {
+            fail TensorError { message: "cuda matmul_nt shape mismatch" }
+        }
+        let out = Vec.filled(m * n, 0.0f32)
+        if m == 0 || n == 0 || k == 0 {
+            return out
+        }
+        check_cu("cuCtxSetCurrent", CudaFfi.number(ctx.set_context, ctx.context))?
+        let c = cache.with_mutex { mut slot =>
+            let taken = std.mem.replace(mut slot, .None)
+            match taken {
+                .Some(gc) => gc,
+                .None => GpuCache.new(),
+            }
+        }
+        let run_err: Option<TensorError> = try {
+            let a_bytes = m * k * 4
+            let b_bytes = n * k * 4
+            let c_bytes = m * n * 4
+            let sa = ctx.ensure_buf(c.scratch_a, c.scratch_a_bytes, a_bytes)?
+            c.scratch_a = sa.0
+            c.scratch_a_bytes = sa.1
+            let sb = ctx.ensure_buf(c.scratch_b, c.scratch_b_bytes, b_bytes)?
+            c.scratch_b = sb.0
+            c.scratch_b_bytes = sb.1
+            let sc = ctx.ensure_buf(c.scratch_c, c.scratch_c_bytes, c_bytes)?
+            c.scratch_c = sc.0
+            c.scratch_c_bytes = sc.1
+            check_cu("htod(a)", CudaFfi.htod_f32(ctx.htod, c.scratch_a, a, a_bytes))?
+            check_cu("htod(b)", CudaFfi.htod_f32(ctx.htod, c.scratch_b, b, b_bytes))?
+            let alpha: [f32; 1] = [1.0]
+            let beta: [f32; 1] = [0.0]
+            check_cu(
+                "cublasSgemm_v2(matmul_nt)",
+                CudaFfi.sgemm(
+                    ctx.cublas_sgemm,
+                    ctx.cublas_handle,
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    n.to_i32(),
+                    m.to_i32(),
+                    k.to_i32(),
+                    alpha,
+                    c.scratch_b,
+                    k.to_i32(),
+                    c.scratch_a,
+                    k.to_i32(),
+                    beta,
+                    c.scratch_c,
+                    n.to_i32(),
+                ),
+            )?
+            check_cu("cuCtxSynchronize", CudaFfi.nothing(ctx.sync))?
+            check_cu("dtoh(out)", CudaFfi.dtoh_f32(ctx.dtoh, mut out, c.scratch_c, c_bytes))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        cache.with_mutex { mut slot =>
+            let _ = std.mem.replace(mut slot, .Some(move c))
+        }
+        if run_err is .Some(e) {
+            fail e
+        }
+        out
+    }
+
+    fn attention_gqa_128(
+        q: [f32],
+        k: [f32],
+        v: [f32],
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        mask: Option<[u8]>,
+        causal: bool,
+        gate: Option<[f32]>,
+    ) -> Vec<f32> fails { TensorError } {
+        let q_dim = n_heads * 128
+        let kv_dim = n_kv_heads * 128
+        if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
+            fail TensorError { message: "cuda attention_gqa_128 invalid heads" }
+        }
+        if q.len() != seq_len * q_dim || k.len() != seq_len * kv_dim || v.len() != seq_len * kv_dim {
+            fail TensorError { message: "cuda attention_gqa_128 QKV length mismatch" }
+        }
+        let out = Vec.filled(seq_len * q_dim, 0.0f32)
+        if seq_len == 0 {
+            return out
+        }
+        check_cu("cuCtxSetCurrent", CudaFfi.number(ctx.set_context, ctx.context))?
+        let c = cache.with_mutex { mut slot =>
+            let taken = std.mem.replace(mut slot, .None)
+            match taken {
+                .Some(gc) => gc,
+                .None => GpuCache.new(),
+            }
+        }
+        let run_err: Option<TensorError> = try {
+            let q_bytes = q.len() * 4
+            let kv_bytes = k.len() * 4
+            let sq = ctx.ensure_buf(c.scratch_a, c.scratch_a_bytes, q_bytes)?
+            c.scratch_a = sq.0
+            c.scratch_a_bytes = sq.1
+            let sk = ctx.ensure_buf(c.scratch_b, c.scratch_b_bytes, kv_bytes)?
+            c.scratch_b = sk.0
+            c.scratch_b_bytes = sk.1
+            let sv = ctx.ensure_buf(c.scratch_w, c.scratch_w_bytes, kv_bytes)?
+            c.scratch_w = sv.0
+            c.scratch_w_bytes = sv.1
+            let so = ctx.ensure_buf(c.scratch_c, c.scratch_c_bytes, q_bytes)?
+            c.scratch_c = so.0
+            c.scratch_c_bytes = so.1
+            check_cu("htod(q)", CudaFfi.htod_f32(ctx.htod, c.scratch_a, q, q_bytes))?
+            check_cu("htod(k)", CudaFfi.htod_f32(ctx.htod, c.scratch_b, k, kv_bytes))?
+            check_cu("htod(v)", CudaFfi.htod_f32(ctx.htod, c.scratch_w, v, kv_bytes))?
+
+            let has_mask: u64 = 0
+            let mask_ptr: u64 = 0
+            if mask is .Some(ms) {
+                if ms.len() != seq_len {
+                    fail TensorError { message: "cuda attention_gqa_128 mask length mismatch" }
+                }
+                let sm = ctx.ensure_buf(c.scratch_mask, c.scratch_mask_bytes, seq_len)?
+                c.scratch_mask = sm.0
+                c.scratch_mask_bytes = sm.1
+                check_cu("htod(mask)", CudaFfi.htod_u8(ctx.htod, c.scratch_mask, ms, seq_len))?
+                has_mask = 1
+                mask_ptr = c.scratch_mask
+            }
+
+            let has_gate: u64 = 0
+            let gate_ptr: u64 = 0
+            if gate is .Some(gs) {
+                if gs.len() != seq_len * q_dim {
+                    fail TensorError { message: "cuda attention_gqa_128 gate length mismatch" }
+                }
+                let sg = ctx.ensure_buf(c.scratch_gate, c.scratch_gate_bytes, q_bytes)?
+                c.scratch_gate = sg.0
+                c.scratch_gate_bytes = sg.1
+                check_cu("htod(gate)", CudaFfi.htod_f32(ctx.htod, c.scratch_gate, gs, q_bytes))?
+                has_gate = 1
+                gate_ptr = c.scratch_gate
+            }
+
+            let kargs: [u64; 12] = [
+                c.scratch_a,
+                c.scratch_b,
+                c.scratch_w,
+                mask_ptr,
+                gate_ptr,
+                c.scratch_c,
+                seq_len.to_u32().to_u64(),
+                n_heads.to_u32().to_u64(),
+                n_kv_heads.to_u32().to_u64(),
+                if causal { 1u64 } else { 0u64 },
+                has_mask,
+                has_gate,
+            ]
+            ctx.launch_kernel(ctx.k_flash_attn, seq_len.to_u32(), n_heads.to_u32(), 32, kargs)?
+            check_cu("cuCtxSynchronize", CudaFfi.nothing(ctx.sync))?
+            check_cu("dtoh(attn_out)", CudaFfi.dtoh_f32(ctx.dtoh, mut out, c.scratch_c, q_bytes))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        cache.with_mutex { mut slot =>
+            let _ = std.mem.replace(mut slot, .Some(move c))
+        }
+        if run_err is .Some(e) {
+            fail e
+        }
+        out
+    }
+
+    fn clear_cache() -> () {
+        let c = cache.with_mutex { mut slot =>
+            let taken = std.mem.replace(mut slot, .None)
+            match taken {
+                .Some(gc) => gc,
+                .None => GpuCache.new(),
+            }
+        }
+        ctx.free_all(move c)
+        cache.with_mutex { mut slot =>
+            let _ = std.mem.replace(mut slot, .Some(GpuCache.new()))
+        }
+    }
+}

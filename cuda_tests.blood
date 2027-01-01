@@ -1,0 +1,100 @@
+/// Parity tests comparing `CudaCublas` against `CpuRef` on rectangular shapes.
+namespace tensor.cuda_tests
+
+priv fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for i in 0..a.len() {
+        let d = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        if d > m { m = d }
+    }
+    m
+}
+
+test "cuda parity linear F32, BF16, F8_E4M3 with bias and matmul_nt" {
+    let m: u64 = 17
+    let k: u64 = 33
+    let n: u64 = 23
+    let x = tensor.randn_seeded(m * k, 101)
+    let w_f32 = tensor.randn_seeded(n * k, 202)
+    let bias = tensor.randn_seeded(n, 303)
+    let w_f32_bytes = tensor.f32_to_le_bytes(w_f32)
+    let w_bf16_bytes = tensor.f32_to_bf16_le_bytes(w_f32)
+    let w_fp8 = Vec.with_capacity(n * k)
+    for i in 0..(n * k) {
+        // Deterministic valid OCP e4m3fn bytes avoiding NaN (0x7F/0xFF).
+        let sign: u8 = if (i % 3) == 0 { 0x80 } else { 0x00 }
+        let mag: u8 = ((i * 7 + 13) % 60).to_u8()
+        w_fp8.push(sign | mag)
+    }
+
+    let spec_f32 = tensor.WeightSpec { key: "t_f32", dtype: .F32, out_features: n, in_features: k, scale: 1.0 }
+    let spec_bf16 = tensor.WeightSpec { key: "t_bf16", dtype: .BF16, out_features: n, in_features: k, scale: 1.0 }
+    let spec_fp8 = tensor.WeightSpec { key: "t_fp8", dtype: .F8E4M3, out_features: n, in_features: k, scale: 0.03125 }
+
+    let ref_f32: Vec<f32> = []
+    let ref_bf16: Vec<f32> = []
+    let ref_fp8: Vec<f32> = []
+    let ref_mnt: Vec<f32> = []
+    provide { tensor.CpuRef } {
+        ref_f32 = tensor.TensorBackend.linear(x, m, k, spec_f32, w_f32_bytes, .Some(bias))?
+        ref_bf16 = tensor.TensorBackend.linear(x, m, k, spec_bf16, w_bf16_bytes, .Some(bias))?
+        ref_fp8 = tensor.TensorBackend.linear(x, m, k, spec_fp8, w_fp8, .Some(bias))?
+        ref_mnt = tensor.TensorBackend.matmul_nt(x, m, k, w_f32, n)?
+    }
+
+    provide { std.Unsafe, tensor.CudaFfi } {
+        let ctx = tensor.CudaContext.open()?
+        let cache = tensor.CudaContext.new_cache()
+        defer ctx.close(move cache)
+        provide { tensor.CudaCublas(ctx, cache) } {
+            let gpu_f32 = tensor.TensorBackend.linear(x, m, k, spec_f32, w_f32_bytes, .Some(bias))?
+            // Second call exercises cached GPU weight path.
+            let gpu_f32_cached = tensor.TensorBackend.linear(x, m, k, spec_f32, w_f32_bytes, .Some(bias))?
+            let gpu_bf16 = tensor.TensorBackend.linear(x, m, k, spec_bf16, w_bf16_bytes, .Some(bias))?
+            let gpu_fp8 = tensor.TensorBackend.linear(x, m, k, spec_fp8, w_fp8, .Some(bias))?
+            let gpu_mnt = tensor.TensorBackend.matmul_nt(x, m, k, w_f32, n)?
+            tensor.TensorBackend.clear_cache()
+
+            assert max_abs_diff(ref_f32, gpu_f32) < 1e-4
+            assert max_abs_diff(gpu_f32, gpu_f32_cached) < 1e-6
+            assert max_abs_diff(ref_bf16, gpu_bf16) < 0.08
+            assert max_abs_diff(ref_fp8, gpu_fp8) < 0.05
+            assert max_abs_diff(ref_mnt, gpu_mnt) < 1e-4
+        }
+    }
+}
+
+test "cuda parity flash_attn_128 causal+mask and bidirectional GQA+mask+gate" {
+    let seq: u64 = 19
+    let nh: u64 = 8
+    let nkvh: u64 = 2
+    let q = tensor.randn_seeded(seq * nh * 128, 11)
+    let k = tensor.randn_seeded(seq * nkvh * 128, 22)
+    let v = tensor.randn_seeded(seq * nkvh * 128, 33)
+    let gate = tensor.randn_seeded(seq * nh * 128, 44)
+    let mask = Vec.filled(seq, 1u8)
+    mask[5] = 0u8
+    mask[17] = 0u8
+    mask[18] = 0u8
+
+    let ref_causal: Vec<f32> = []
+    let ref_bidir: Vec<f32> = []
+    provide { tensor.CpuRef } {
+        ref_causal = tensor.TensorBackend.attention_gqa_128(q, k, v, seq, nh, nkvh, .Some(mask), true, .None)?
+        ref_bidir = tensor.TensorBackend.attention_gqa_128(q, k, v, seq, nh, nkvh, .Some(mask), false, .Some(gate))?
+    }
+
+    provide { std.Unsafe, tensor.CudaFfi } {
+        let ctx = tensor.CudaContext.open()?
+        let cache = tensor.CudaContext.new_cache()
+        defer ctx.close(move cache)
+        provide { tensor.CudaCublas(ctx, cache) } {
+            let gpu_causal = tensor.TensorBackend.attention_gqa_128(q, k, v, seq, nh, nkvh, .Some(mask), true, .None)?
+            let gpu_bidir = tensor.TensorBackend.attention_gqa_128(q, k, v, seq, nh, nkvh, .Some(mask), false, .Some(gate))?
+            tensor.TensorBackend.clear_cache()
+
+            assert max_abs_diff(ref_causal, gpu_causal) < 1e-4
+            assert max_abs_diff(ref_bidir, gpu_bidir) < 1e-4
+        }
+    }
+}
