@@ -34,10 +34,9 @@ Pure-Blood dense tensor math primitives and pluggable `TensorBackend` service fo
 
 ## Dependencies
 
-Expects a shared Blood workspace containing:
 - `blas` (`source: .Blood`)
-- `safetensors` (`blood-safetensors`)
-- `verify` (`source: .Blood`, `test_deps`)
+- [`blood-safetensors`](https://github.com/jonathanhecl/blood-safetensors) (`safetensors`)
+- `verify` (`source: .Blood`, tests only)
 
 ## Build & Test
 
