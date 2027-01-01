@@ -1,20 +1,24 @@
-/// Pluggable dense tensor compute service and pure-Blood CPU reference layer.
+/// Pluggable dense tensor compute service with both host-slice and resident-buffer APIs.
+///
+/// The resident `BufId` API keeps activations in backend memory (VRAM on `CudaCublas`) across
+/// full transformer blocks and VAE layers, eliminating per-op PCIe round-trips and host syncs.
 namespace tensor
 
-/// Compute backend service for matrix multiplications and GQA head_dim=128 attention.
+/// Opaque handle to a backend-resident `f32` or `u8` buffer.
+@derive(Copy, Eq, Hash)
+pub struct BufId {
+    pub id: u64,
+}
+
+/// Compute backend service for dense matrix ops, GQA head_dim=128 attention, and resident GPU ops.
 pub service TensorBackend {
+    // --- Legacy host-slice API (preserved for compatibility and simple unit tests) ---
+
     /// Computes `X[m, k] @ W[out_features, in_features]^T + bias`, where `k == in_features`.
     fn linear(x: [f32], m: u64, k: u64, w: WeightSpec, w_raw: [u8], bias: Option<[f32]>) -> Vec<f32> fails { TensorError };
     /// Computes `A[m, k] @ B[n, k]^T` with both inputs in `f32`.
     fn matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fails { TensorError };
-    /// Computes scaled dot-product attention with `head_dim = 128` and optional GQA, key-padding mask,
-    /// causal masking, and post-attention sigmoid gate (`out *= sigmoid(gate)`).
-    ///
-    /// Layouts:
-    /// - `q`: `[seq_len, n_heads * 128]`
-    /// - `k`, `v`: `[seq_len, n_kv_heads * 128]`
-    /// - `mask`: optional `[seq_len]` (`0` masks out key position `j` and zeros padded query rows)
-    /// - `gate`: optional `[seq_len, n_heads * 128]`
+    /// Computes scaled dot-product attention with `head_dim = 128` and optional GQA, mask, causal, gate.
     fn attention_gqa_128(
         q: [f32],
         k: [f32],
@@ -26,35 +30,187 @@ pub service TensorBackend {
         causal: bool,
         gate: Option<[f32]>,
     ) -> Vec<f32> fails { TensorError };
-    /// Releases any cached weight/scratch buffers held by the backend.
+    /// Releases any cached weight/scratch/resident buffers held by the backend.
     fn clear_cache() -> ();
+
+    // --- Resident buffer lifecycle ---
+
+    /// Allocates a resident buffer and uploads `f32` data from host memory.
+    fn upload_f32(data: [f32]) -> BufId fails { TensorError };
+    /// Allocates a resident buffer and uploads `u8` data from host memory.
+    fn upload_u8(data: [u8]) -> BufId fails { TensorError };
+    /// Allocates an uninitialized resident buffer holding `len` `f32` elements.
+    fn alloc_f32(len: u64) -> BufId fails { TensorError };
+    /// Synchronizes pending work and copies `len` `f32` elements back to host memory.
+    fn download_f32(id: BufId, len: u64) -> Vec<f32> fails { TensorError };
+    /// Frees a resident buffer previously returned by `upload_*` or `alloc_f32`.
+    fn free_buf(id: BufId) -> ();
+
+    // --- Resident compute ops (async on CUDA, zero host round-trips) ---
+
+    /// Computes `out[m, n] = x[m, k] @ W[n, k]^T + bias` using cached raw weights on backend.
+    fn linear_buf(
+        x: BufId,
+        m: u64,
+        k: u64,
+        w: WeightSpec,
+        w_raw: [u8],
+        bias_key: Option<str>,
+        bias_vals: Option<[f32]>,
+        out: BufId,
+    ) fails { TensorError };
+    /// Computes `out[m, n] = A[m, k] @ B[n, k]^T` with all buffers resident on backend.
+    fn matmul_nt_buf(a: BufId, m: u64, k: u64, b: BufId, n: u64, out: BufId) fails { TensorError };
+    /// Accumulates a cached low-rank LoRA delta directly into `out`:
+    /// `out += scale * (x @ A^T) @ B^T`.
+    fn linear_lora_add_buf(
+        x: BufId,
+        m: u64,
+        k: u64,
+        a_key: str,
+        a_raw: [u8],
+        a_dtype: safetensors.DType,
+        b_key: str,
+        b_raw: [u8],
+        b_dtype: safetensors.DType,
+        rank: u64,
+        out_features: u64,
+        scale: f32,
+        out: BufId,
+    ) fails { TensorError };
+    /// Resident GQA attention (`head_dim = 128`) writing into `out`.
+    fn attention_gqa_128_buf(
+        q: BufId,
+        k: BufId,
+        v: BufId,
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        mask: Option<BufId>,
+        causal: bool,
+        gate: Option<BufId>,
+        out: BufId,
+    ) fails { TensorError };
+    /// Batched resident GQA attention (`head_dim = 128`) over `batch` independent sequences.
+    fn attention_gqa_128_batched_buf(
+        q: BufId,
+        k: BufId,
+        v: BufId,
+        batch: u64,
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        gate: Option<BufId>,
+        out: BufId,
+    ) fails { TensorError };
+
+    // --- Resident norm / activation / modulation / RoPE / vision ops ---
+
+    /// Row-wise RMSNorm (`out == x` allowed for in-place per-head QK norm).
+    fn rms_norm_buf(x: BufId, rows: u64, dim: u64, w: BufId, eps: f32, offset_one: bool, out: BufId) fails { TensorError };
+    /// AdaLN modulation: `out[r, j] = (1 + mod[scale_off + j]) * x[r, j] + mod[shift_off + j]`.
+    fn adaln_mod_buf(x: BufId, rows: u64, dim: u64, mod_buf: BufId, scale_off: u64, shift_off: u64, out: BufId) fails { TensorError };
+    /// Gated residual add: `dst[r, j] += mod[gate_off + j] * src[r, j]`.
+    fn gated_residual_add_buf(dst: BufId, src: BufId, rows: u64, dim: u64, mod_buf: BufId, gate_off: u64) fails { TensorError };
+    /// In-place elementwise addition: `dst[i] += src[i]`.
+    fn add_inplace_buf(dst: BufId, src: BufId, len: u64) fails { TensorError };
+    /// In-place SwiGLU: `gate_and_out[i] = silu(gate_and_out[i]) * up[i]`.
+    fn swiglu_inplace_buf(gate_and_out: BufId, up: BufId, len: u64) fails { TensorError };
+    /// In-place `GELU(approximate="tanh")`.
+    fn gelu_tanh_inplace_buf(x: BufId, len: u64) fails { TensorError };
+    /// In-place `SiLU(x)`.
+    fn silu_inplace_buf(x: BufId, len: u64) fails { TensorError };
+    /// In-place 1D split-half NeoX RoPE using precomputed `(cos, sin)` `[seq_len, head_dim/2]`.
+    fn rope_1d_neox_apply_buf(x: BufId, cos_buf: BufId, sin_buf: BufId, seq_len: u64, n_heads: u64, head_dim: u64) fails { TensorError };
+    /// In-place 3D interleaved RoPE using precomputed `(cos, sin)` `[seq_len, head_dim/2]`.
+    fn rope_3d_interleaved_apply_buf(x: BufId, cos_buf: BufId, sin_buf: BufId, seq_len: u64, n_heads: u64, head_dim: u64) fails { TensorError };
+    /// Channel-wise RMSNorm for CHW tensors (`QwenImageRMS_norm`), optionally fused with `SiLU`.
+    fn channel_rms_norm_chw_buf(x: BufId, gamma: BufId, c: u64, h: u64, w: u64, apply_silu: bool, out: BufId) fails { TensorError };
+    /// Extracts a row-tiled 3x3 pad-1 im2col patch matrix `[tile_h * w, c * 9]` into `out_cols`.
+    fn im2col_3x3_pad1_tile_buf(x: BufId, c: u64, h: u64, w: u64, y0: u64, tile_h: u64, out_cols: BufId) fails { TensorError };
+    /// Scatters a row-major tile `[tile_h * w, out_c]` plus `bias[out_c]` into CHW `out_chw`.
+    fn col_out_to_chw_tile_bias_buf(y_tile: BufId, bias: BufId, out_c: u64, h: u64, w: u64, y0: u64, tile_h: u64, out_chw: BufId) fails { TensorError };
+    /// Transposes CHW `[c, hw]` into row-major HWC `[hw, c]`.
+    fn chw_to_hwc_buf(x: BufId, c: u64, hw: u64, out_hwc: BufId) fails { TensorError };
+    /// Nearest-neighbor 2x spatial upsampling `[c, h, w]` -> `[c, 2*h, 2*w]`.
+    fn nearest_upsample_2x_chw_buf(x: BufId, c: u64, h: u64, w: u64, out: BufId) fails { TensorError };
+}
+
+/// Host-memory buffer store backing `CpuRef`.
+pub struct CpuBufStore {
+    priv f32s: Map<u64, Vec<f32>>,
+    priv u8s: Map<u64, Vec<u8>>,
+    priv next_id: u64,
+}
+
+/// Creates a new thread-safe `CpuBufStore` handle for `CpuRef`.
+pub fn CpuStore.new() -> std.sync.Shared<std.sync.Mutex<Option<CpuBufStore>>> {
+    std.sync.Shared.new_mutex(.Some(CpuBufStore { f32s: Map.new(), u8s: Map.new(), next_id: 1 }))
+}
+
+/// Releases a `CpuBufStore` handle previously created with `CpuStore.new()`.
+pub fn CpuStore.release(move store: std.sync.Shared<std.sync.Mutex<Option<CpuBufStore>>>) {
+    std.sync.Shared.release_mutex(move store)
+}
+
+priv fn take_cpu_store(store: std.sync.Shared<std.sync.Mutex<Option<CpuBufStore>>>) -> CpuBufStore {
+    store.with_mutex { mut slot =>
+        match std.mem.replace(mut slot, .None) {
+            .Some(s) => s,
+            .None => CpuBufStore { f32s: Map.new(), u8s: Map.new(), next_id: 1 },
+        }
+    }
+}
+
+priv fn put_cpu_store(store: std.sync.Shared<std.sync.Mutex<Option<CpuBufStore>>>, move s: CpuBufStore) {
+    store.with_mutex { mut slot =>
+        let _ = std.mem.replace(mut slot, .Some(move s))
+    }
+}
+
+priv fn cpu_get_f32(s: CpuBufStore, id: BufId) -> Vec<f32> fails { TensorError } {
+    match s.f32s.lookup(id.id) {
+        .Some(v) => v,
+        .None => fail TensorError { message: "CpuRef missing f32 buffer ${id.id}" },
+    }
+}
+
+priv fn cpu_get_u8(s: CpuBufStore, id: BufId) -> Vec<u8> fails { TensorError } {
+    match s.u8s.lookup(id.id) {
+        .Some(v) => v,
+        .None => fail TensorError { message: "CpuRef missing u8 buffer ${id.id}" },
+    }
+}
+
+priv fn cpu_linear_impl(x: [f32], m: u64, k: u64, w: WeightSpec, w_raw: [u8], bias: Option<[f32]>) -> Vec<f32> fails { TensorError } {
+    if x.len() != m * k || k != w.in_features {
+        fail TensorError { message: "linear shape mismatch: x=[$m, $k], w=[${w.out_features}, ${w.in_features}]" }
+    }
+    let n = w.out_features
+    let w_f32 = Vec.with_capacity(n * k)
+    let total = n * k
+    for i in 0..total {
+        w_f32.push(decode_weight_elem(w_raw, w.dtype, i, w.scale)?)
+    }
+    let out = cpu_matmul_nt(x, m, k, w_f32, n)?
+    if bias is .Some(b) {
+        if b.len() != n {
+            fail TensorError { message: "linear bias mismatch: expected $n, got ${b.len()}" }
+        }
+        for r in 0..m {
+            let row = r * n
+            for c in 0..n {
+                out[row + c] += b[c]
+            }
+        }
+    }
+    out
 }
 
 /// Pure-Blood CPU reference implementation using `blas.Ref`.
-pub layer CpuRef: TensorBackend {
+pub layer CpuRef(store: std.sync.Shared<std.sync.Mutex<Option<CpuBufStore>>>): TensorBackend {
     fn linear(x: [f32], m: u64, k: u64, w: WeightSpec, w_raw: [u8], bias: Option<[f32]>) -> Vec<f32> fails { TensorError } {
-        if x.len() != m * k || k != w.in_features {
-            fail TensorError { message: "linear shape mismatch: x=[$m, $k], w=[${w.out_features}, ${w.in_features}]" }
-        }
-        let n = w.out_features
-        let w_f32 = Vec.with_capacity(n * k)
-        let total = n * k
-        for i in 0..total {
-            w_f32.push(decode_weight_elem(w_raw, w.dtype, i, w.scale)?)
-        }
-        let out = cpu_matmul_nt(x, m, k, w_f32, n)?
-        if bias is .Some(b) {
-            if b.len() != n {
-                fail TensorError { message: "linear bias mismatch: expected $n, got ${b.len()}" }
-            }
-            for r in 0..m {
-                let row = r * n
-                for c in 0..n {
-                    out[row + c] += b[c]
-                }
-            }
-        }
-        out
+        cpu_linear_impl(x, m, k, w, w_raw, bias)?
     }
 
     fn matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fails { TensorError } {
@@ -76,7 +232,489 @@ pub layer CpuRef: TensorBackend {
     }
 
     fn clear_cache() -> () {
-        // CpuRef keeps no persistent cache.
+        let _ = take_cpu_store(store)
+        put_cpu_store(store, CpuBufStore { f32s: Map.new(), u8s: Map.new(), next_id: 1 })
+    }
+
+    fn upload_f32(data: [f32]) -> BufId fails { TensorError } {
+        let s = take_cpu_store(store)
+        let id = s.next_id
+        s.next_id += 1
+        s.f32s.insert(id, data.to_vec())
+        put_cpu_store(store, move s)
+        BufId { id }
+    }
+
+    fn upload_u8(data: [u8]) -> BufId fails { TensorError } {
+        let s = take_cpu_store(store)
+        let id = s.next_id
+        s.next_id += 1
+        s.u8s.insert(id, data.to_vec())
+        put_cpu_store(store, move s)
+        BufId { id }
+    }
+
+    fn alloc_f32(len: u64) -> BufId fails { TensorError } {
+        let s = take_cpu_store(store)
+        let id = s.next_id
+        s.next_id += 1
+        s.f32s.insert(id, Vec.filled(len, 0.0f32))
+        put_cpu_store(store, move s)
+        BufId { id }
+    }
+
+    fn download_f32(id: BufId, len: u64) -> Vec<f32> fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Result<Vec<f32>, TensorError> = try cpu_get_f32(s, id)
+        put_cpu_store(store, move s)
+        let v = res?
+        if v.len() < len {
+            fail TensorError { message: "CpuRef download_f32 len mismatch" }
+        }
+        v[0..len].to_vec()
+    }
+
+    fn free_buf(id: BufId) -> () {
+        let s = take_cpu_store(store)
+        let _ = s.f32s.remove(id.id)
+        let _ = s.u8s.remove(id.id)
+        put_cpu_store(store, move s)
+    }
+
+    fn linear_buf(
+        x: BufId,
+        m: u64,
+        k: u64,
+        w: WeightSpec,
+        w_raw: [u8],
+        _bias_key: Option<str>,
+        bias_vals: Option<[f32]>,
+        out: BufId,
+    ) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let ov = cpu_linear_impl(xv, m, k, w, w_raw, bias_vals)?
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn matmul_nt_buf(a: BufId, m: u64, k: u64, b: BufId, n: u64, out: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let av = cpu_get_f32(s, a)?
+            let bv = cpu_get_f32(s, b)?
+            let ov = cpu_matmul_nt(av, m, k, bv, n)?
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn linear_lora_add_buf(
+        x: BufId,
+        m: u64,
+        k: u64,
+        _a_key: str,
+        a_raw: [u8],
+        a_dtype: safetensors.DType,
+        _b_key: str,
+        b_raw: [u8],
+        b_dtype: safetensors.DType,
+        rank: u64,
+        out_features: u64,
+        scale: f32,
+        out: BufId,
+    ) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let ov = cpu_get_f32(s, out)?
+            let a_f32 = Vec.with_capacity(rank * k)
+            for i in 0..(rank * k) { a_f32.push(decode_weight_elem(a_raw, a_dtype, i, 1.0)?) }
+            let b_f32 = Vec.with_capacity(out_features * rank)
+            for i in 0..(out_features * rank) { b_f32.push(decode_weight_elem(b_raw, b_dtype, i, 1.0)?) }
+            let tmp = cpu_matmul_nt(xv, m, k, a_f32, rank)?
+            let delta = cpu_matmul_nt(tmp, m, rank, b_f32, out_features)?
+            for i in 0..ov.len() { ov[i] += scale * delta[i] }
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn attention_gqa_128_buf(
+        q: BufId,
+        k: BufId,
+        v: BufId,
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        mask: Option<BufId>,
+        causal: bool,
+        gate: Option<BufId>,
+        out: BufId,
+    ) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let qv = cpu_get_f32(s, q)?
+            let kv = cpu_get_f32(s, k)?
+            let vv = cpu_get_f32(s, v)?
+            let mv: Option<Vec<u8>> = match mask {
+                .Some(mid) => .Some(cpu_get_u8(s, mid)?),
+                .None => .None,
+            }
+            let gv: Option<Vec<f32>> = match gate {
+                .Some(gid) => .Some(cpu_get_f32(s, gid)?),
+                .None => .None,
+            }
+            let ov = match (mv, gv) {
+                (.Some(m_u8), .Some(g_f32)) => cpu_attention_gqa_128(qv, kv, vv, seq_len, n_heads, n_kv_heads, .Some(m_u8), causal, .Some(g_f32))?,
+                (.Some(m_u8), .None) => cpu_attention_gqa_128(qv, kv, vv, seq_len, n_heads, n_kv_heads, .Some(m_u8), causal, .None)?,
+                (.None, .Some(g_f32)) => cpu_attention_gqa_128(qv, kv, vv, seq_len, n_heads, n_kv_heads, .None, causal, .Some(g_f32))?,
+                (.None, .None) => cpu_attention_gqa_128(qv, kv, vv, seq_len, n_heads, n_kv_heads, .None, causal, .None)?,
+            }
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn attention_gqa_128_batched_buf(
+        q: BufId,
+        k: BufId,
+        v: BufId,
+        batch: u64,
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        gate: Option<BufId>,
+        out: BufId,
+    ) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let qv = cpu_get_f32(s, q)?
+            let kv = cpu_get_f32(s, k)?
+            let vv = cpu_get_f32(s, v)?
+            let gv: Option<Vec<f32>> = match gate {
+                .Some(gid) => .Some(cpu_get_f32(s, gid)?),
+                .None => .None,
+            }
+            let q_stride = seq_len * n_heads * 128
+            let kv_stride = seq_len * n_kv_heads * 128
+            let ov = Vec.filled(batch * q_stride, 0.0f32)
+            for b in 0..batch {
+                let qb = b * q_stride
+                let kb = b * kv_stride
+                let ob = match gv {
+                    .Some(gs) => cpu_attention_gqa_128(qv[qb..qb + q_stride], kv[kb..kb + kv_stride], vv[kb..kb + kv_stride], seq_len, n_heads, n_kv_heads, .None, false, .Some(gs[qb..qb + q_stride]))?,
+                    .None => cpu_attention_gqa_128(qv[qb..qb + q_stride], kv[kb..kb + kv_stride], vv[kb..kb + kv_stride], seq_len, n_heads, n_kv_heads, .None, false, .None)?,
+                }
+                for j in 0..q_stride { ov[qb + j] = ob[j] }
+            }
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn rms_norm_buf(x: BufId, rows: u64, dim: u64, w: BufId, eps: f32, offset_one: bool, out: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let wv = cpu_get_f32(s, w)?
+            let ov = if offset_one {
+                rms_norm_offset(xv[0..rows * dim], wv, eps)?
+            } else {
+                rms_norm(xv[0..rows * dim], wv, eps)?
+            }
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn adaln_mod_buf(x: BufId, rows: u64, dim: u64, mod_buf: BufId, scale_off: u64, shift_off: u64, out: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let mv = cpu_get_f32(s, mod_buf)?
+            let ov = Vec.filled(rows * dim, 0.0f32)
+            for r in 0..rows {
+                let row = r * dim
+                for j in 0..dim {
+                    ov[row + j] = (1.0 + mv[scale_off + j]) * xv[row + j] + mv[shift_off + j]
+                }
+            }
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn gated_residual_add_buf(dst: BufId, src: BufId, rows: u64, dim: u64, mod_buf: BufId, gate_off: u64) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let dv = cpu_get_f32(s, dst)?
+            let sv = cpu_get_f32(s, src)?
+            let mv = cpu_get_f32(s, mod_buf)?
+            for r in 0..rows {
+                let row = r * dim
+                for j in 0..dim {
+                    dv[row + j] += mv[gate_off + j] * sv[row + j]
+                }
+            }
+            s.f32s.insert(dst.id, dv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn add_inplace_buf(dst: BufId, src: BufId, len: u64) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let dv = cpu_get_f32(s, dst)?
+            let sv = cpu_get_f32(s, src)?
+            for i in 0..len { dv[i] += sv[i] }
+            s.f32s.insert(dst.id, dv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn swiglu_inplace_buf(gate_and_out: BufId, up: BufId, len: u64) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let gv = cpu_get_f32(s, gate_and_out)?
+            let uv = cpu_get_f32(s, up)?
+            for i in 0..len {
+                let g = gv[i]
+                gv[i] = (g / (1.0 + (-g).exp())) * uv[i]
+            }
+            s.f32s.insert(gate_and_out.id, gv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn gelu_tanh_inplace_buf(x: BufId, len: u64) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            gelu_tanh_inplace(mut xv[0..len])
+            s.f32s.insert(x.id, xv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn silu_inplace_buf(x: BufId, len: u64) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            silu_inplace(mut xv[0..len])
+            s.f32s.insert(x.id, xv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn rope_1d_neox_apply_buf(x: BufId, cos_buf: BufId, sin_buf: BufId, seq_len: u64, n_heads: u64, head_dim: u64) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let cs = cpu_get_f32(s, cos_buf)?
+            let sn = cpu_get_f32(s, sin_buf)?
+            let half = head_dim / 2
+            for si in 0..seq_len {
+                let fb = si * half
+                for h in 0..n_heads {
+                    let base = (si * n_heads + h) * head_dim
+                    for d in 0..half {
+                        let x0 = xv[base + d]
+                        let x1 = xv[base + half + d]
+                        let c = cs[fb + d]
+                        let sv = sn[fb + d]
+                        xv[base + d] = x0 * c - x1 * sv
+                        xv[base + half + d] = x1 * c + x0 * sv
+                    }
+                }
+            }
+            s.f32s.insert(x.id, xv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn rope_3d_interleaved_apply_buf(x: BufId, cos_buf: BufId, sin_buf: BufId, seq_len: u64, n_heads: u64, head_dim: u64) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let cs = cpu_get_f32(s, cos_buf)?
+            let sn = cpu_get_f32(s, sin_buf)?
+            rope_3d_interleaved_inplace(mut xv, cs, sn, seq_len, n_heads, head_dim)?
+            s.f32s.insert(x.id, xv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn channel_rms_norm_chw_buf(x: BufId, gamma: BufId, c: u64, h: u64, w: u64, apply_silu: bool, out: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let gv = cpu_get_f32(s, gamma)?
+            let ov = channel_rms_norm_chw(xv, gv, c, h, w)?
+            if apply_silu {
+                silu_inplace(mut ov)
+            }
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn im2col_3x3_pad1_tile_buf(x: BufId, c: u64, h: u64, w: u64, y0: u64, tile_h: u64, out_cols: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let hw = h * w
+            let k_dim = c * 9
+            let cols = Vec.filled(tile_h * w * k_dim, 0.0f32)
+            for ty in 0..tile_h {
+                let y = y0 + ty
+                for xi in 0..w {
+                    let row_base = (ty * w + xi) * k_dim
+                    for ch in 0..c {
+                        let c_base = ch * hw
+                        let col_c = row_base + ch * 9
+                        for ky in 0..3u64 {
+                            let sy = y.to_i64() + ky.to_i64() - 1
+                            if sy < 0 || sy >= h.to_i64() { continue }
+                            let sy_off = c_base + sy.to_u64() * w
+                            for kx in 0..3u64 {
+                                let sx = xi.to_i64() + kx.to_i64() - 1
+                                if sx < 0 || sx >= w.to_i64() { continue }
+                                cols[col_c + ky * 3 + kx] = xv[sy_off + sx.to_u64()]
+                            }
+                        }
+                    }
+                }
+            }
+            s.f32s.insert(out_cols.id, cols)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn col_out_to_chw_tile_bias_buf(y_tile: BufId, bias: BufId, out_c: u64, h: u64, w: u64, y0: u64, tile_h: u64, out_chw: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let yv = cpu_get_f32(s, y_tile)?
+            let bv = cpu_get_f32(s, bias)?
+            let ov = cpu_get_f32(s, out_chw)?
+            let hw = h * w
+            for ty in 0..tile_h {
+                let dst_y = (y0 + ty) * w
+                for xi in 0..w {
+                    let src = (ty * w + xi) * out_c
+                    let dst = dst_y + xi
+                    for oc in 0..out_c {
+                        ov[oc * hw + dst] = yv[src + oc] + bv[oc]
+                    }
+                }
+            }
+            s.f32s.insert(out_chw.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn chw_to_hwc_buf(x: BufId, c: u64, hw: u64, out_hwc: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let ov = Vec.filled(c * hw, 0.0f32)
+            for ch in 0..c {
+                let base = ch * hw
+                for p in 0..hw {
+                    ov[p * c + ch] = xv[base + p]
+                }
+            }
+            s.f32s.insert(out_hwc.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn nearest_upsample_2x_chw_buf(x: BufId, c: u64, h: u64, w: u64, out: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let ov = nearest_upsample_2x_chw(xv, c, h, w)?
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
     }
 }
 
@@ -90,7 +728,7 @@ priv fn cpu_matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fa
     }
     provide { blas.Ref } {
         blas.Blas.sgemm(.NoTrans, .Trans, m, n, k, 1.0, a, k, b, k, 0.0, mut out, n) catch {
-            e => fail TensorError { message: "blas sgemm failed" },
+            _ => fail TensorError { message: "blas sgemm failed" },
         }
     }
     out
@@ -218,5 +856,32 @@ pub fn linear_mapped(
     match bias_vec {
         .Some(bv) => TensorBackend.linear(x, m, k, spec, raw, .Some(bv))?,
         .None => TensorBackend.linear(x, m, k, spec, raw, .None)?,
+    }
+}
+
+/// Resident-buffer convenience helper calling `TensorBackend.linear_buf` on a zero-copy mmap.
+pub fn linear_mapped_buf(
+    mf: safetensors.MappedFile,
+    name: str,
+    x: BufId,
+    m: u64,
+    k: u64,
+    bias_name: Option<str>,
+    out: BufId,
+) needs { TensorBackend } fails { TensorError } {
+    let spec = WeightSpec.from_mapped(mf, name)?
+    let raw = mf.raw(name) catch {
+        e => fail TensorError { message: "weight '$name' raw: ${e.message}" },
+    }
+    match bias_name {
+        .Some(bn) => {
+            let bv = mf.dequant_f32s(bn) catch {
+                e => fail TensorError { message: "bias '$bn': ${e.message}" },
+            }
+            TensorBackend.linear_buf(x, m, k, spec, raw, .Some(bn.clone()), .Some(bv), out)?
+        },
+        .None => {
+            TensorBackend.linear_buf(x, m, k, spec, raw, .None, .None, out)?
+        },
     }
 }

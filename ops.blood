@@ -251,6 +251,31 @@ pub fn swiglu(gate: [f32], up: [f32]) -> Vec<f32> fails { TensorError } {
     out
 }
 
+/// Precomputes 1D NeoX RoPE `(cos, sin)` tables for consecutive positions `0..seq_len`.
+/// Returns `(cos_table, sin_table)` each with layout `[seq_len, head_dim / 2]`.
+pub fn rope_1d_freqs(seq_len: u64, head_dim: u64, theta: f64) -> (Vec<f32>, Vec<f32>) fails { TensorError } {
+    if head_dim % 2 != 0 {
+        fail TensorError { message: "rope_1d_freqs head_dim must be even" }
+    }
+    let half = head_dim / 2
+    let dim_f = head_dim.to_f64()
+    let inv_freq = Vec.with_capacity(half)
+    for d in 0..half {
+        inv_freq.push(1.0 / theta.pow((2 * d).to_f64() / dim_f))
+    }
+    let cos_tbl = Vec.with_capacity(seq_len * half)
+    let sin_tbl = Vec.with_capacity(seq_len * half)
+    for s in 0..seq_len {
+        let pos = s.to_f64()
+        for d in 0..half {
+            let ang = pos * inv_freq[d]
+            cos_tbl.push(ang.cos().to_f32())
+            sin_tbl.push(ang.sin().to_f32())
+        }
+    }
+    (cos_tbl, sin_tbl)
+}
+
 /// In-place 1D split-half NeoX RoPE (`x` layout `[seq, n_heads, head_dim]`).
 /// Uses consecutive positions `0..seq_len` (or caller-provided positions).
 pub fn rope_1d_neox_inplace(mut x: [f32], seq_len: u64, n_heads: u64, head_dim: u64, theta: f64) fails { TensorError } {

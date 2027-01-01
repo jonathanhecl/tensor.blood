@@ -1,4 +1,4 @@
-/// Parity tests comparing `CudaCublas` against `CpuRef` on rectangular shapes.
+/// Parity tests comparing `CudaCublas` against `CpuRef` for both host-slice and resident `BufId` APIs.
 namespace tensor.cuda_tests
 
 priv fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
@@ -21,7 +21,6 @@ test "cuda parity linear F32, BF16, F8_E4M3 with bias and matmul_nt" {
     let w_bf16_bytes = tensor.f32_to_bf16_le_bytes(w_f32)
     let w_fp8 = Vec.with_capacity(n * k)
     for i in 0..(n * k) {
-        // Deterministic valid OCP e4m3fn bytes avoiding NaN (0x7F/0xFF).
         let sign: u8 = if (i % 3) == 0 { 0x80 } else { 0x00 }
         let mag: u8 = ((i * 7 + 13) % 60).to_u8()
         w_fp8.push(sign | mag)
@@ -35,7 +34,9 @@ test "cuda parity linear F32, BF16, F8_E4M3 with bias and matmul_nt" {
     let ref_bf16: Vec<f32> = []
     let ref_fp8: Vec<f32> = []
     let ref_mnt: Vec<f32> = []
-    provide { tensor.CpuRef } {
+    let cpu_store = tensor.CpuStore.new()
+    defer tensor.CpuStore.release(move cpu_store)
+    provide { tensor.CpuRef(cpu_store) } {
         ref_f32 = tensor.TensorBackend.linear(x, m, k, spec_f32, w_f32_bytes, .Some(bias))?
         ref_bf16 = tensor.TensorBackend.linear(x, m, k, spec_bf16, w_bf16_bytes, .Some(bias))?
         ref_fp8 = tensor.TensorBackend.linear(x, m, k, spec_fp8, w_fp8, .Some(bias))?
@@ -48,7 +49,6 @@ test "cuda parity linear F32, BF16, F8_E4M3 with bias and matmul_nt" {
         defer ctx.close(move cache)
         provide { tensor.CudaCublas(ctx, cache) } {
             let gpu_f32 = tensor.TensorBackend.linear(x, m, k, spec_f32, w_f32_bytes, .Some(bias))?
-            // Second call exercises cached GPU weight path.
             let gpu_f32_cached = tensor.TensorBackend.linear(x, m, k, spec_f32, w_f32_bytes, .Some(bias))?
             let gpu_bf16 = tensor.TensorBackend.linear(x, m, k, spec_bf16, w_bf16_bytes, .Some(bias))?
             let gpu_fp8 = tensor.TensorBackend.linear(x, m, k, spec_fp8, w_fp8, .Some(bias))?
@@ -79,7 +79,9 @@ test "cuda parity flash_attn_128 causal+mask and bidirectional GQA+mask+gate" {
 
     let ref_causal: Vec<f32> = []
     let ref_bidir: Vec<f32> = []
-    provide { tensor.CpuRef } {
+    let cpu_store = tensor.CpuStore.new()
+    defer tensor.CpuStore.release(move cpu_store)
+    provide { tensor.CpuRef(cpu_store) } {
         ref_causal = tensor.TensorBackend.attention_gqa_128(q, k, v, seq, nh, nkvh, .Some(mask), true, .None)?
         ref_bidir = tensor.TensorBackend.attention_gqa_128(q, k, v, seq, nh, nkvh, .Some(mask), false, .Some(gate))?
     }
@@ -96,5 +98,133 @@ test "cuda parity flash_attn_128 causal+mask and bidirectional GQA+mask+gate" {
             assert max_abs_diff(ref_causal, gpu_causal) < 1e-4
             assert max_abs_diff(ref_bidir, gpu_bidir) < 1e-4
         }
+    }
+}
+
+priv fn run_resident_ops_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) needs { tensor.TensorBackend } fails { tensor.TensorError } {
+    // 1. rms_norm (direct out-of-place, offset in-place)
+    let x_n = tensor.randn_seeded(4 * 300, 1)
+    let w_n = tensor.randn_seeded(300, 2)
+    let bx = tensor.TensorBackend.upload_f32(x_n)?
+    let bw = tensor.TensorBackend.upload_f32(w_n)?
+    let bo = tensor.TensorBackend.alloc_f32(4 * 300)?
+    tensor.TensorBackend.rms_norm_buf(bx, 4, 300, bw, 1e-6, false, bo)?
+    let out_rms = tensor.TensorBackend.download_f32(bo, 4 * 300)?
+    tensor.TensorBackend.rms_norm_buf(bx, 4, 300, bw, 1e-5, true, bx)?
+    let out_rms_ip = tensor.TensorBackend.download_f32(bx, 4 * 300)?
+
+    // 2. adaln_mod + gated_residual_add
+    let mod_v = tensor.randn_seeded(3 * 300, 3)
+    let bm = tensor.TensorBackend.upload_f32(mod_v)?
+    tensor.TensorBackend.adaln_mod_buf(bo, 4, 300, bm, 0, 300, bo)?
+    let out_adaln = tensor.TensorBackend.download_f32(bo, 4 * 300)?
+    tensor.TensorBackend.gated_residual_add_buf(bo, bx, 4, 300, bm, 600)?
+    let out_gres = tensor.TensorBackend.download_f32(bo, 4 * 300)?
+
+    // 3. swiglu + gelu_tanh + silu
+    let g_in = tensor.randn_seeded(512, 4)
+    let u_in = tensor.randn_seeded(512, 5)
+    let bg = tensor.TensorBackend.upload_f32(g_in)?
+    let bu = tensor.TensorBackend.upload_f32(u_in)?
+    tensor.TensorBackend.swiglu_inplace_buf(bg, bu, 512)?
+    let out_swiglu = tensor.TensorBackend.download_f32(bg, 512)?
+    tensor.TensorBackend.gelu_tanh_inplace_buf(bu, 512)?
+    let out_gelu = tensor.TensorBackend.download_f32(bu, 512)?
+
+    // 4. rope_1d + rope_3d
+    let rx = tensor.randn_seeded(5 * 2 * 128, 6)
+    let (c1, s1) = tensor.rope_1d_freqs(5, 128, 5000000.0)?
+    let br1 = tensor.TensorBackend.upload_f32(rx)?
+    let bc1 = tensor.TensorBackend.upload_f32(c1)?
+    let bs1 = tensor.TensorBackend.upload_f32(s1)?
+    tensor.TensorBackend.rope_1d_neox_apply_buf(br1, bc1, bs1, 5, 2, 128)?
+    let out_r1 = tensor.TensorBackend.download_f32(br1, 5 * 2 * 128)?
+
+    let pos = tensor.randn_seeded(5 * 3, 7)
+    let (c3, s3) = tensor.rope_3d_freqs(pos, 5, [32u64, 48, 48], 1000.0)?
+    let br3 = tensor.TensorBackend.upload_f32(rx)?
+    let bc3 = tensor.TensorBackend.upload_f32(c3)?
+    let bs3 = tensor.TensorBackend.upload_f32(s3)?
+    tensor.TensorBackend.rope_3d_interleaved_apply_buf(br3, bc3, bs3, 5, 2, 128)?
+    let out_r3 = tensor.TensorBackend.download_f32(br3, 5 * 2 * 128)?
+
+    // 5. batched attention + LoRA add
+    let q_b = tensor.randn_seeded(3 * 4 * 2 * 128, 8)
+    let k_b = tensor.randn_seeded(3 * 4 * 1 * 128, 9)
+    let v_b = tensor.randn_seeded(3 * 4 * 1 * 128, 10)
+    let g_b = tensor.randn_seeded(3 * 4 * 2 * 128, 11)
+    let bq = tensor.TensorBackend.upload_f32(q_b)?
+    let bk = tensor.TensorBackend.upload_f32(k_b)?
+    let bv = tensor.TensorBackend.upload_f32(v_b)?
+    let bga = tensor.TensorBackend.upload_f32(g_b)?
+    let boa = tensor.TensorBackend.alloc_f32(3 * 4 * 2 * 128)?
+    tensor.TensorBackend.attention_gqa_128_batched_buf(bq, bk, bv, 3, 4, 2, 1, .Some(bga), boa)?
+    let out_ba = tensor.TensorBackend.download_f32(boa, 3 * 4 * 2 * 128)?
+
+    let lx = tensor.randn_seeded(7 * 16, 12)
+    let la = tensor.randn_seeded(4 * 16, 13)
+    let lb = tensor.randn_seeded(12 * 4, 14)
+    let base_o = tensor.randn_seeded(7 * 12, 15)
+    let blx = tensor.TensorBackend.upload_f32(lx)?
+    let blo = tensor.TensorBackend.upload_f32(base_o)?
+    tensor.TensorBackend.linear_lora_add_buf(
+        blx, 7, 16, "lora_A", tensor.f32_to_le_bytes(la), .F32,
+        "lora_B", tensor.f32_to_le_bytes(lb), .F32, 4, 12, 0.75, blo,
+    )?
+    let out_lora = tensor.TensorBackend.download_f32(blo, 7 * 12)?
+
+    // 6. VAE ops: channel_rms_norm_chw(silu) + im2col tile + col_out_to_chw_tile_bias + chw_to_hwc + upsample_2x
+    let img = tensor.randn_seeded(3 * 5 * 7, 16)
+    let gam = tensor.randn_seeded(3, 17)
+    let bias = tensor.randn_seeded(3, 18)
+    let bimg = tensor.TensorBackend.upload_f32(img)?
+    let bgam = tensor.TensorBackend.upload_f32(gam)?
+    let bbias = tensor.TensorBackend.upload_f32(bias)?
+    let bnorm = tensor.TensorBackend.alloc_f32(3 * 5 * 7)?
+    tensor.TensorBackend.channel_rms_norm_chw_buf(bimg, bgam, 3, 5, 7, true, bnorm)?
+    let bcols = tensor.TensorBackend.alloc_f32(3 * 7 * 3 * 9)?
+    tensor.TensorBackend.im2col_3x3_pad1_tile_buf(bnorm, 3, 5, 7, 1, 3, bcols)?
+    let bh = tensor.TensorBackend.alloc_f32(3 * 5 * 7)?
+    tensor.TensorBackend.col_out_to_chw_tile_bias_buf(bnorm, bbias, 3, 5, 7, 1, 3, bh)?
+    let bhwc = tensor.TensorBackend.alloc_f32(3 * 5 * 7)?
+    tensor.TensorBackend.chw_to_hwc_buf(bimg, 3, 35, bhwc)?
+    let bup = tensor.TensorBackend.alloc_f32(3 * 10 * 14)?
+    tensor.TensorBackend.nearest_upsample_2x_chw_buf(bimg, 3, 5, 7, bup)?
+    let out_vae = tensor.TensorBackend.download_f32(bcols, 3 * 7 * 3 * 9)?
+    let _ = tensor.TensorBackend.download_f32(bh, 3 * 5 * 7)?
+    let _ = tensor.TensorBackend.download_f32(bhwc, 3 * 5 * 7)?
+    for v in tensor.TensorBackend.download_f32(bup, 3 * 10 * 14)? {
+        out_vae.push(v)
+    }
+
+    tensor.TensorBackend.clear_cache()
+    (out_rms, out_rms_ip, out_adaln, out_gres, out_swiglu, out_gelu, out_r1, out_r3, out_ba, out_lora, out_vae)
+}
+
+test "cuda parity all resident BufId PTX kernels vs CpuRef" {
+    let cpu_store = tensor.CpuStore.new()
+    defer tensor.CpuStore.release(move cpu_store)
+    let r: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = provide { tensor.CpuRef(cpu_store) } {
+        run_resident_ops_suite()?
+    }
+
+    provide { std.Unsafe, tensor.CudaFfi } {
+        let ctx = tensor.CudaContext.open()?
+        let cache = tensor.CudaContext.new_cache()
+        defer ctx.close(move cache)
+        let g: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = provide { tensor.CudaCublas(ctx, cache) } {
+            run_resident_ops_suite()?
+        }
+        assert max_abs_diff(r.0, g.0) < 1e-4
+        assert max_abs_diff(r.1, g.1) < 1e-4
+        assert max_abs_diff(r.2, g.2) < 1e-4
+        assert max_abs_diff(r.3, g.3) < 1e-4
+        assert max_abs_diff(r.4, g.4) < 1e-4
+        assert max_abs_diff(r.5, g.5) < 1e-4
+        assert max_abs_diff(r.6, g.6) < 1e-4
+        assert max_abs_diff(r.7, g.7) < 1e-4
+        assert max_abs_diff(r.8, g.8) < 1e-4
+        assert max_abs_diff(r.9, g.9) < 1e-4
+        assert max_abs_diff(r.10, g.10) < 1e-4
     }
 }

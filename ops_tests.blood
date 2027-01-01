@@ -110,7 +110,9 @@ test "causal conv3d kt_last, im2col, upsample, randn" {
 }
 
 test "CpuRef linear F32, BF16, F8_E4M3 with bias and matmul_nt" {
-    provide { tensor.CpuRef } {
+    let store = tensor.CpuStore.new()
+    defer tensor.CpuStore.release(move store)
+    provide { tensor.CpuRef(store) } {
         let x: [f32; 6] = [1.0, 2.0, 3.0, -1.0, 0.5, 2.0]
         let w_vals: [f32; 6] = [1.0, -1.0, 2.0, 0.5, 2.0, -0.5]
         let bias: [f32; 2] = [0.25, -0.5]
@@ -141,7 +143,9 @@ test "CpuRef linear F32, BF16, F8_E4M3 with bias and matmul_nt" {
 }
 
 test "CpuRef attention_gqa_128 causal, mask, and gate" {
-    provide { tensor.CpuRef } {
+    let store = tensor.CpuStore.new()
+    defer tensor.CpuStore.release(move store)
+    provide { tensor.CpuRef(store) } {
         let seq: u64 = 3
         let nh: u64 = 2
         let nkvh: u64 = 1
