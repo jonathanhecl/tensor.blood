@@ -1,9 +1,36 @@
 Package {
     name: "tensor"
-    ffi: Ffi { symbols: ["dlopen", "dlsym", "memcpy", "@indirect"] }
+    ffi: Ffi {
+        symbols: ["tb_*", "memcpy", "@indirect"]
+        macos: Link {
+            c_sources: ["metal_bridge.m"]
+            include_dirs: ["."]
+            c_flags: ["-std=gnu23", "-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["Metal", "MetalPerformanceShaders", "MetalPerformanceShadersGraph", "Foundation"]
+        }
+        linux: Link {
+            c_sources: ["platform_linux.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            libs: ["dl"]
+        }
+        windows: Link {
+            c_sources: ["platform_windows.c"]
+            include_dirs: ["."]
+            c_flags: ["-O2"]
+        }
+    }
     deps: [
         Dep { name: "blas", source: .Blood },
-        Dep { name: "safetensors" },
+        Dep {
+            name: "safetensors",
+            source: .Git {
+                url: "https://github.com/jonathanhecl/blood-safetensors.git",
+                rev: "9b58f6b518c1399a354a53f88d569120deaf983d",
+                path: "safetensors",
+            },
+            caps: [.Fs],
+        },
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

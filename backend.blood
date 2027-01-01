@@ -249,8 +249,7 @@ pub layer CpuRef(store: std.sync.Shared<std.sync.Mutex<Option<CpuBufStore>>>): T
     }
 
     fn clear_cache() -> () {
-        let _ = take_cpu_store(store)
-        put_cpu_store(store, CpuBufStore { f32s: Map.new(), u8s: Map.new(), next_id: 1 })
+        // CpuRef does not maintain a separate weight/bias cache; live BufId handles remain valid.
     }
 
     fn upload_f32(data: [f32]) -> BufId fails { TensorError } {

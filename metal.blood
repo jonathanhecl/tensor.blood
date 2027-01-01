@@ -1,0 +1,1239 @@
+/// Native Apple Silicon Metal + MPS backend for `TensorBackend` with embedded MSL 3.1 kernels.
+///
+/// Uses `simdgroup_bfloat8x8` hardware matrix multiply-accumulate for `BF16` and `F8_E4M3` linear
+/// layers (matching cuBLAS BF16->F32 semantics without FP16 overflow), `MPSMatrixMultiplication`
+/// for `F32 -> F32` GEMMs, and unified-memory (`MTLResourceStorageModeShared`) resident buffers.
+namespace tensor
+
+/// Platform IDs returned by `tb_os_kind` / `platform_os()`.
+pub const OS_LINUX: i32 = 1
+pub const OS_MACOS: i32 = 2
+pub const OS_WINDOWS: i32 = 3
+
+/// Cross-platform OS probe and Metal bridge C ABI (implemented in `metal_bridge.m` on macOS).
+pub shareable extern service MetalFfi {
+    fn os_kind() -> i32 = "tb_os_kind";
+    fn last_error(mut buf: [u8]) -> u64 = "tb_metal_last_error";
+    fn open(mut out_ctx: u64, mut name_buf: [u8], mut out_name_len: u64, mut out_rec_mem: u64) -> i32 = "tb_metal_open";
+    fn close(ctx: u64) = "tb_metal_close";
+    fn allocated_bytes(ctx: u64) -> u64 = "tb_metal_allocated_bytes";
+    fn alloc(ctx: u64, bytes: u64, mut out_buf: u64) -> i32 = "tb_metal_alloc";
+    fn upload_u8(ctx: u64, src: [u8], mut out_buf: u64) -> i32 = "tb_metal_upload_u8";
+    fn upload_f32(ctx: u64, src: [f32], mut out_buf: u64) -> i32 = "tb_metal_upload_f32";
+    fn write_u8(ctx: u64, buf: u64, src: [u8]) -> i32 = "tb_metal_write_u8";
+    fn write_f32(ctx: u64, buf: u64, src: [f32]) -> i32 = "tb_metal_write_f32";
+    fn download_f32(ctx: u64, buf: u64, mut dst: [f32]) -> i32 = "tb_metal_download_f32";
+    fn free_buf(ctx: u64, buf: u64) = "tb_metal_free";
+    fn sync(ctx: u64) -> i32 = "tb_metal_sync";
+    fn sgemm_nt(ctx: u64, a: u64, b: u64, c: u64, m: u32, n: u32, k: u32, alpha: f32, beta: f32) -> i32 = "tb_metal_sgemm_nt";
+    fn bf16_gemm(ctx: u64, a: u64, b: u64, c: u64, m: u32, n: u32, k: u32, trans_r: u32) -> i32 = "tb_metal_bf16_gemm";
+    fn dispatch(
+        ctx: u64,
+        kernel_id: u32,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        tx: u32,
+        ty: u32,
+        tz: u32,
+        bufs: [u64],
+        params: [u32],
+    ) -> i32 = "tb_metal_dispatch";
+}
+
+// Kernel IDs matching `tb_kernel_names` in `metal_bridge.m`.
+const K_F32_TO_BF16: u32 = 0
+const K_F8_TO_BF16: u32 = 1
+const K_GEMM_NT_BF16_F32: u32 = 2
+const K_ADD_BIAS: u32 = 3
+const K_FLASH_ATTN_128: u32 = 4
+const K_RMS_NORM: u32 = 5
+const K_ADALN_MOD: u32 = 6
+const K_GATED_RES: u32 = 7
+const K_ADD_INPLACE: u32 = 8
+const K_SWIGLU_INPLACE: u32 = 9
+const K_SILU_INPLACE: u32 = 10
+const K_GELU_TANH_INPLACE: u32 = 11
+const K_ROPE_1D: u32 = 12
+const K_ROPE_3D: u32 = 13
+const K_COPY_SLICE: u32 = 14
+const K_SOFTMAX_ROWS: u32 = 15
+const K_CH_RMS_NORM: u32 = 16
+const K_IM2COL: u32 = 17
+const K_COL_OUT: u32 = 18
+const K_CHW_TO_HWC: u32 = 19
+const K_UPSAMPLE_2X: u32 = 20
+const K_PACK_Q_GROUP_BF16: u32 = 21
+const K_PACK_KV_HEAD_BF16: u32 = 22
+const K_MASKED_SOFTMAX_BF16: u32 = 23
+const K_UNPACK_O_GROUP_GATE: u32 = 24
+
+/// Returns the compile-time OS kind (`OS_LINUX`, `OS_MACOS`, or `OS_WINDOWS`).
+pub fn platform_os() -> i32 needs { MetalFfi } {
+    MetalFfi.os_kind()
+}
+
+@derive(Copy)
+priv struct MetalBuf {
+    ptr: u64,
+    bytes: u64,
+}
+
+/// Thread-safe Metal weight, bias, resident-buffer, and scratch cache passed to `MetalBackend`.
+pub struct MetalCache {
+    weights: Map<str, MetalBuf>,
+    weight_order: Vec<str>,
+    biases: Map<str, MetalBuf>,
+    bufs: Map<u64, MetalBuf>,
+    next_id: u64,
+    weight_bytes: u64,
+    scratch_x_bf16: MetalBuf,
+    scratch_w_bf16: MetalBuf,
+    scratch_lora_tmp: MetalBuf,
+    scratch_attn_q: MetalBuf,
+    scratch_attn_k: MetalBuf,
+    scratch_attn_v: MetalBuf,
+    scratch_attn_s: MetalBuf,
+    scratch_attn_p: MetalBuf,
+    scratch_attn_o: MetalBuf,
+    last_x_bf16_ptr: u64,
+    last_x_bf16_numel: u64,
+    dummy_u8: u64,
+    dummy_f32: u64,
+}
+
+priv fn MetalCache.new() -> MetalCache {
+    MetalCache {
+        weights: Map.new(),
+        weight_order: [],
+        biases: Map.new(),
+        bufs: Map.new(),
+        next_id: 1,
+        weight_bytes: 0,
+        scratch_x_bf16: MetalBuf { ptr: 0, bytes: 0 },
+        scratch_w_bf16: MetalBuf { ptr: 0, bytes: 0 },
+        scratch_lora_tmp: MetalBuf { ptr: 0, bytes: 0 },
+        scratch_attn_q: MetalBuf { ptr: 0, bytes: 0 },
+        scratch_attn_k: MetalBuf { ptr: 0, bytes: 0 },
+        scratch_attn_v: MetalBuf { ptr: 0, bytes: 0 },
+        scratch_attn_s: MetalBuf { ptr: 0, bytes: 0 },
+        scratch_attn_p: MetalBuf { ptr: 0, bytes: 0 },
+        scratch_attn_o: MetalBuf { ptr: 0, bytes: 0 },
+        last_x_bf16_ptr: 0,
+        last_x_bf16_numel: 0,
+        dummy_u8: 0,
+        dummy_f32: 0,
+    }
+}
+
+priv fn metal_invalidate_x_bf16(mut c: MetalCache) {
+    c.last_x_bf16_ptr = 0
+    c.last_x_bf16_numel = 0
+}
+
+priv fn check_mtl(op: str, rc: i32) needs { MetalFfi } fails { TensorError } {
+    if rc != 0 {
+        let raw: [u8; 2048] = [0; 2048]
+        let n = MetalFfi.last_error(mut raw)
+        let msg = std.text.from_utf8_lossy(raw[0..n])
+        fail TensorError { message: "$op: $msg" }
+    }
+}
+
+/// Active Apple Metal device, command queue, and precompiled MSL compute pipelines.
+pub struct MetalContext {
+    pub device_name: str,
+    pub total_memory: u64,
+    pub max_weight_cache_bytes: u64,
+    priv raw: u64,
+}
+
+/// Opens the default Apple Silicon Metal device and precompiles all 21 MSL 3.1 compute kernels.
+pub fn MetalContext.open() -> MetalContext needs { MetalFfi } fails { TensorError } {
+    let raw: u64 = 0
+    let name_buf = Vec.filled(256, 0u8)
+    let name_len: u64 = 0
+    let rec_mem: u64 = 0
+    check_mtl("Metal open", MetalFfi.open(mut raw, mut name_buf, mut name_len, mut rec_mem))?
+    let max_cache = if rec_mem > 0 { (rec_mem / 4) * 3 } else { 8_000_000_000 }
+    MetalContext {
+        device_name: std.text.from_utf8_lossy(name_buf[0..name_len]),
+        total_memory: rec_mem,
+        max_weight_cache_bytes: max_cache,
+        raw,
+    }
+}
+
+/// Creates a fresh empty Metal weight/scratch cache for use with `MetalBackend`.
+pub fn MetalContext.new_cache() -> std.sync.Shared<std.sync.Mutex<Option<MetalCache>>> {
+    std.sync.Shared.new_mutex(.Some(MetalCache.new()))
+}
+
+priv fn take_metal_cache(cache: std.sync.Shared<std.sync.Mutex<Option<MetalCache>>>) -> MetalCache {
+    cache.with_mutex { mut slot =>
+        match std.mem.replace(mut slot, .None) {
+            .Some(c) => c,
+            .None => MetalCache.new(),
+        }
+    }
+}
+
+priv fn put_metal_cache(cache: std.sync.Shared<std.sync.Mutex<Option<MetalCache>>>, move c: MetalCache) {
+    cache.with_mutex { mut slot =>
+        let _ = std.mem.replace(mut slot, .Some(move c))
+    }
+}
+
+priv fn MetalContext.free_weight_bias_caches(ctx: MetalContext, mut c: MetalCache) needs { MetalFfi } {
+    for kv in c.weights.entries() {
+        MetalFfi.free_buf(ctx.raw, kv.1.ptr)
+    }
+    c.weights = Map.new()
+    c.weight_order = []
+    c.weight_bytes = 0
+    for kv in c.biases.entries() {
+        MetalFfi.free_buf(ctx.raw, kv.1.ptr)
+    }
+    c.biases = Map.new()
+    if c.scratch_attn_q.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_q.ptr); c.scratch_attn_q = MetalBuf { ptr: 0, bytes: 0 } }
+    if c.scratch_attn_k.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_k.ptr); c.scratch_attn_k = MetalBuf { ptr: 0, bytes: 0 } }
+    if c.scratch_attn_v.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_v.ptr); c.scratch_attn_v = MetalBuf { ptr: 0, bytes: 0 } }
+    if c.scratch_attn_s.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_s.ptr); c.scratch_attn_s = MetalBuf { ptr: 0, bytes: 0 } }
+    if c.scratch_attn_p.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_p.ptr); c.scratch_attn_p = MetalBuf { ptr: 0, bytes: 0 } }
+    if c.scratch_attn_o.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_o.ptr); c.scratch_attn_o = MetalBuf { ptr: 0, bytes: 0 } }
+    metal_invalidate_x_bf16(mut c)
+}
+
+/// Releases all cached Metal buffers, scratch buffers, pipelines, and the device context.
+pub fn MetalContext.close(ctx: MetalContext, move cache: std.sync.Shared<std.sync.Mutex<Option<MetalCache>>>) needs { MetalFfi } {
+    let c = take_metal_cache(cache)
+    ctx.free_weight_bias_caches(mut c)
+    for kv in c.bufs.entries() {
+        MetalFfi.free_buf(ctx.raw, kv.1.ptr)
+    }
+    if c.scratch_x_bf16.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_x_bf16.ptr) }
+    if c.scratch_w_bf16.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_w_bf16.ptr) }
+    if c.scratch_lora_tmp.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_lora_tmp.ptr) }
+    if c.scratch_attn_q.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_q.ptr) }
+    if c.scratch_attn_k.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_k.ptr) }
+    if c.scratch_attn_v.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_v.ptr) }
+    if c.scratch_attn_s.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_s.ptr) }
+    if c.scratch_attn_p.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_p.ptr) }
+    if c.scratch_attn_o.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_o.ptr) }
+    if c.dummy_u8 != 0 { MetalFfi.free_buf(ctx.raw, c.dummy_u8) }
+    if c.dummy_f32 != 0 { MetalFfi.free_buf(ctx.raw, c.dummy_f32) }
+    MetalFfi.close(ctx.raw)
+    std.sync.Shared.release_mutex(move cache)
+}
+
+priv fn metal_get_buf(c: MetalCache, id: BufId) -> u64 fails { TensorError } {
+    match c.bufs.lookup(id.id) {
+        .Some(b) => b.ptr,
+        .None => fail TensorError { message: "MetalBackend missing buffer ${id.id}" },
+    }
+}
+
+priv fn MetalContext.ensure_dummy_u8(ctx: MetalContext, mut c: MetalCache) -> u64 needs { MetalFfi } fails { TensorError } {
+    if c.dummy_u8 == 0 {
+        let p: u64 = 0
+        check_mtl("alloc dummy_u8", MetalFfi.alloc(ctx.raw, 4, mut p))?
+        c.dummy_u8 = p
+    }
+    c.dummy_u8
+}
+
+priv fn MetalContext.ensure_dummy_f32(ctx: MetalContext, mut c: MetalCache) -> u64 needs { MetalFfi } fails { TensorError } {
+    if c.dummy_f32 == 0 {
+        let p: u64 = 0
+        check_mtl("alloc dummy_f32", MetalFfi.alloc(ctx.raw, 16, mut p))?
+        c.dummy_f32 = p
+    }
+    c.dummy_f32
+}
+
+priv fn MetalContext.ensure_scratch(ctx: MetalContext, cur: MetalBuf, need_bytes: u64) -> MetalBuf needs { MetalFfi } fails { TensorError } {
+    if cur.ptr != 0 && cur.bytes >= need_bytes {
+        return cur
+    }
+    if cur.ptr != 0 {
+        MetalFfi.free_buf(ctx.raw, cur.ptr)
+    }
+    let p: u64 = 0
+    let alloc_bytes = if need_bytes < 4 { 4 } else { need_bytes }
+    check_mtl("alloc scratch", MetalFfi.alloc(ctx.raw, alloc_bytes, mut p))?
+    MetalBuf { ptr: p, bytes: alloc_bytes }
+}
+
+priv fn MetalContext.evict_weights_for(ctx: MetalContext, mut c: MetalCache, need_bytes: u64) needs { MetalFfi } {
+    while c.weight_bytes + need_bytes > ctx.max_weight_cache_bytes && !c.weight_order.is_empty() {
+        let oldest = c.weight_order[0].clone()
+        let next_order: Vec<str> = []
+        for i in 1..c.weight_order.len() {
+            next_order.push(c.weight_order[i].clone())
+        }
+        c.weight_order = next_order
+        if c.weights.remove(oldest) is .Some(wb) {
+            MetalFfi.free_buf(ctx.raw, wb.ptr)
+            c.weight_bytes = if c.weight_bytes >= wb.bytes { c.weight_bytes - wb.bytes } else { 0 }
+        }
+    }
+}
+
+priv fn MetalContext.ensure_weight_ptr(ctx: MetalContext, mut c: MetalCache, key: str, raw: [u8]) -> u64 needs { MetalFfi } fails { TensorError } {
+    if c.weights.lookup(key) is .Some(wb) {
+        return wb.ptr
+    }
+    let nbytes = raw.len()
+    ctx.evict_weights_for(mut c, nbytes)
+    let p: u64 = 0
+    check_mtl("upload weight '$key'", MetalFfi.upload_u8(ctx.raw, raw, mut p))?
+    c.weights.insert(key.clone(), MetalBuf { ptr: p, bytes: nbytes })
+    c.weight_order.push(key.clone())
+    c.weight_bytes += nbytes
+    p
+}
+
+priv fn MetalContext.ensure_bias_ptr(ctx: MetalContext, mut c: MetalCache, key: str, vals: [f32]) -> u64 needs { MetalFfi } fails { TensorError } {
+    if c.biases.lookup(key) is .Some(bb) {
+        return bb.ptr
+    }
+    if vals.is_empty() {
+        fail TensorError { message: "MetalBackend bias '$key' not cached and no values provided" }
+    }
+    let p: u64 = 0
+    check_mtl("upload bias '$key'", MetalFfi.upload_f32(ctx.raw, vals, mut p))?
+    c.biases.insert(key.clone(), MetalBuf { ptr: p, bytes: vals.len() * 4 })
+    p
+}
+
+priv fn MetalContext.run_linear_ptrs(
+    ctx: MetalContext,
+    mut c: MetalCache,
+    x_ptr: u64,
+    m: u64,
+    k: u64,
+    w_ptr: u64,
+    w_dtype: safetensors.DType,
+    n: u64,
+    w_scale: f32,
+    out_ptr: u64,
+    alpha: f32,
+    beta: f32,
+) needs { MetalFfi } fails { TensorError } {
+    if m == 0 || n == 0 || k == 0 {
+        return
+    }
+    match w_dtype {
+        .F32 => {
+            check_mtl(
+                "mps sgemm_nt",
+                MetalFfi.sgemm_nt(ctx.raw, x_ptr, w_ptr, out_ptr, m.to_u32(), n.to_u32(), k.to_u32(), alpha, beta),
+            )?
+        },
+        .BF16 | .F8E4M3 => {
+            let x_numel = m * k
+            let sx = ctx.ensure_scratch(c.scratch_x_bf16, x_numel * 2)?
+            c.scratch_x_bf16 = sx
+            if c.last_x_bf16_ptr != x_ptr || c.last_x_bf16_numel != x_numel {
+                let gx_x = (((x_numel + 3) / 4 + 255) / 256).to_u32()
+                let bufs_x: [u64; 2] = [x_ptr, c.scratch_x_bf16.ptr]
+                let p_x: [u32; 1] = [x_numel.to_u32()]
+                check_mtl("f32_to_bf16", MetalFfi.dispatch(ctx.raw, K_F32_TO_BF16, gx_x, 1, 1, 256, 1, 1, bufs_x, p_x))?
+                c.last_x_bf16_ptr = x_ptr
+                c.last_x_bf16_numel = x_numel
+            }
+            let b_bf16_ptr: u64 = if w_dtype == .BF16 {
+                w_ptr
+            } else {
+                let w_numel = n * k
+                let sw = ctx.ensure_scratch(c.scratch_w_bf16, w_numel * 2)?
+                c.scratch_w_bf16 = sw
+                let gx_w = (((w_numel + 3) / 4 + 255) / 256).to_u32()
+                let bufs_w: [u64; 2] = [w_ptr, c.scratch_w_bf16.ptr]
+                let p_w: [u32; 2] = [w_numel.to_u32(), w_scale.to_bits()]
+                check_mtl("f8_e4m3_to_bf16", MetalFfi.dispatch(ctx.raw, K_F8_TO_BF16, gx_w, 1, 1, 256, 1, 1, bufs_w, p_w))?
+                c.scratch_w_bf16.ptr
+            }
+            if alpha == 1.0 && beta == 0.0 && m >= 32 && n >= 32 && k >= 32 {
+                check_mtl(
+                    "mpsgraph bf16_gemm",
+                    MetalFfi.bf16_gemm(ctx.raw, c.scratch_x_bf16.ptr, b_bf16_ptr, out_ptr, m.to_u32(), n.to_u32(), k.to_u32(), 1u32),
+                )?
+            } else {
+                let gx = ((n + 31) / 32).to_u32()
+                let gy = ((m + 31) / 32).to_u32()
+                let bufs_g: [u64; 3] = [c.scratch_x_bf16.ptr, b_bf16_ptr, out_ptr]
+                let p_g: [u32; 5] = [m.to_u32(), n.to_u32(), k.to_u32(), alpha.to_bits(), beta.to_bits()]
+                check_mtl("gemm_nt_bf16_f32", MetalFfi.dispatch(ctx.raw, K_GEMM_NT_BF16_F32, gx, gy, 1, 128, 1, 1, bufs_g, p_g))?
+            }
+        },
+        _ => fail TensorError { message: "MetalBackend unsupported weight dtype ${w_dtype.name()}" },
+    }
+}
+
+priv fn metal_attn_grid_dims(seq_len: u64, n_heads: u64, n_kv_heads: u64) -> (u32, u32, u32, u32) {
+    let group = n_heads / n_kv_heads
+    let gh: u64 = if (group % 4) == 0 {
+        4
+    } else if (group % 2) == 0 {
+        2
+    } else {
+        1
+    }
+    let br: u64 = 8 / gh
+    let gx = ((seq_len + br - 1) / br).to_u32()
+    let gy = (n_heads / gh).to_u32()
+    (gx, gy, br.to_u32(), gh.to_u32())
+}
+
+priv fn MetalContext.run_attention_gqa_128_mps(
+    ctx: MetalContext,
+    mut c: MetalCache,
+    q_ptr: u64,
+    k_ptr: u64,
+    v_ptr: u64,
+    seq_len: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    m_ptr: u64,
+    has_mask: u32,
+    g_ptr: u64,
+    has_gate: u32,
+    out_ptr: u64,
+) needs { MetalFfi } fails { TensorError } {
+    let group = n_heads / n_kv_heads
+    let sub_g: u64 = if (group % 4) == 0 && 4 * seq_len * seq_len * 4 <= 360_000_000 {
+        4
+    } else if (group % 2) == 0 && 2 * seq_len * seq_len * 4 <= 360_000_000 {
+        2
+    } else {
+        1
+    }
+    let sq = ctx.ensure_scratch(c.scratch_attn_q, sub_g * seq_len * 128 * 2)?
+    c.scratch_attn_q = sq
+    let sk = ctx.ensure_scratch(c.scratch_attn_k, seq_len * 128 * 2)?
+    c.scratch_attn_k = sk
+    let sv = ctx.ensure_scratch(c.scratch_attn_v, seq_len * 128 * 2)?
+    c.scratch_attn_v = sv
+    let ss = ctx.ensure_scratch(c.scratch_attn_s, sub_g * seq_len * seq_len * 4)?
+    c.scratch_attn_s = ss
+    let sp = ctx.ensure_scratch(c.scratch_attn_p, sub_g * seq_len * seq_len * 2)?
+    c.scratch_attn_p = sp
+    let so = ctx.ensure_scratch(c.scratch_attn_o, sub_g * seq_len * 128 * 4)?
+    c.scratch_attn_o = so
+
+    let seq_u = seq_len.to_u32()
+    let nh_u = n_heads.to_u32()
+    let nkvh_u = n_kv_heads.to_u32()
+    let gx_kv = ((seq_len * 32 + 255) / 256).to_u32()
+    let scale_bits = 0.0883883476f32.to_bits()
+
+    for kvh in 0..n_kv_heads {
+        let kvh_u = kvh.to_u32()
+        let pk_bufs: [u64; 2] = [k_ptr, c.scratch_attn_k.ptr]
+        let pk_p: [u32; 3] = [seq_u, nkvh_u, kvh_u]
+        check_mtl("pack_kv_head_bf16(K)", MetalFfi.dispatch(ctx.raw, K_PACK_KV_HEAD_BF16, gx_kv, 1, 1, 256, 1, 1, pk_bufs, pk_p))?
+        let pv_bufs: [u64; 2] = [v_ptr, c.scratch_attn_v.ptr]
+        check_mtl("pack_kv_head_bf16(V)", MetalFfi.dispatch(ctx.raw, K_PACK_KV_HEAD_BF16, gx_kv, 1, 1, 256, 1, 1, pv_bufs, pk_p))?
+
+        let g0: u64 = 0
+        while g0 < group {
+            let cur_g = if g0 + sub_g <= group { sub_g } else { group - g0 }
+            let cur_m = cur_g * seq_len
+            let cur_m_u = cur_m.to_u32()
+            let cur_g_u = cur_g.to_u32()
+            let h0_u = (kvh * group + g0).to_u32()
+            let gx_q = ((cur_m * 32 + 255) / 256).to_u32()
+
+            let pq_bufs: [u64; 2] = [q_ptr, c.scratch_attn_q.ptr]
+            let pq_p: [u32; 4] = [seq_u, nh_u, h0_u, cur_g_u]
+            check_mtl("pack_q_group_bf16", MetalFfi.dispatch(ctx.raw, K_PACK_Q_GROUP_BF16, gx_q, 1, 1, 256, 1, 1, pq_bufs, pq_p))?
+
+            check_mtl(
+                "mpsgraph attn_QK",
+                MetalFfi.bf16_gemm(ctx.raw, c.scratch_attn_q.ptr, c.scratch_attn_k.ptr, c.scratch_attn_s.ptr, cur_m_u, seq_u, 128u32, 1u32),
+            )?
+
+            let sm_bufs: [u64; 3] = [c.scratch_attn_s.ptr, m_ptr, c.scratch_attn_p.ptr]
+            let sm_p: [u32; 4] = [cur_m_u, seq_u, has_mask, scale_bits]
+            check_mtl("masked_softmax_to_bf16", MetalFfi.dispatch(ctx.raw, K_MASKED_SOFTMAX_BF16, cur_m_u, 1, 1, 256, 1, 1, sm_bufs, sm_p))?
+
+            check_mtl(
+                "mpsgraph attn_PV",
+                MetalFfi.bf16_gemm(ctx.raw, c.scratch_attn_p.ptr, c.scratch_attn_v.ptr, c.scratch_attn_o.ptr, cur_m_u, 128u32, seq_u, 0u32),
+            )?
+
+            let uo_bufs: [u64; 3] = [c.scratch_attn_o.ptr, g_ptr, out_ptr]
+            let uo_p: [u32; 5] = [seq_u, nh_u, h0_u, cur_g_u, has_gate]
+            check_mtl("unpack_o_group_gate_f32", MetalFfi.dispatch(ctx.raw, K_UNPACK_O_GROUP_GATE, gx_q, 1, 1, 256, 1, 1, uo_bufs, uo_p))?
+
+            g0 += cur_g
+        }
+    }
+    metal_invalidate_x_bf16(mut c)
+}
+
+priv fn MetalContext.run_attention_buf(
+    ctx: MetalContext,
+    mut c: MetalCache,
+    q_ptr: u64,
+    k_ptr: u64,
+    v_ptr: u64,
+    batch: u64,
+    seq_len: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    mask_ptr: u64,
+    has_mask: u32,
+    causal: bool,
+    gate_ptr: u64,
+    has_gate: u32,
+    out_ptr: u64,
+) needs { MetalFfi } fails { TensorError } {
+    if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
+        fail TensorError { message: "MetalBackend attention_gqa_128 invalid heads: $n_heads / $n_kv_heads" }
+    }
+    if batch == 0 || seq_len == 0 { return }
+    let m_ptr = if mask_ptr != 0 { mask_ptr } else { ctx.ensure_dummy_u8(mut c)? }
+    let g_ptr = if gate_ptr != 0 { gate_ptr } else { ctx.ensure_dummy_f32(mut c)? }
+    if batch == 1 && !causal && seq_len >= 64 {
+        ctx.run_attention_gqa_128_mps(mut c, q_ptr, k_ptr, v_ptr, seq_len, n_heads, n_kv_heads, m_ptr, has_mask, g_ptr, has_gate, out_ptr)?
+        return
+    }
+    let (gx, gy, br, gh) = metal_attn_grid_dims(seq_len, n_heads, n_kv_heads)
+    let causal_u: u32 = if causal { 1 } else { 0 }
+    let bufs: [u64; 6] = [q_ptr, k_ptr, v_ptr, m_ptr, g_ptr, out_ptr]
+    let params: [u32; 8] = [
+        seq_len.to_u32(),
+        n_heads.to_u32(),
+        n_kv_heads.to_u32(),
+        causal_u,
+        has_mask,
+        has_gate,
+        br,
+        gh,
+    ]
+    check_mtl(
+        "flash_attn_128",
+        MetalFfi.dispatch(ctx.raw, K_FLASH_ATTN_128, gx, gy, batch.to_u32(), 256, 1, 1, bufs, params),
+    )?
+}
+
+/// `TensorBackend` layer backed by Apple Silicon Metal (`simdgroup_bfloat8x8` + MSL 3.1) and MPS.
+pub layer MetalBackend(ctx: MetalContext, cache: std.sync.Shared<std.sync.Mutex<Option<MetalCache>>>): TensorBackend needs { MetalFfi } {
+    fn linear(x: [f32], m: u64, k: u64, w: WeightSpec, w_raw: [u8], bias: Option<[f32]>) -> Vec<f32> fails { TensorError } {
+        let n = w.out_features
+        if x.len() != m * k || k != w.in_features {
+            fail TensorError { message: "metal linear shape mismatch: x=[$m, $k], w=[$n, ${w.in_features}]" }
+        }
+        let out = Vec.filled(m * n, 0.0f32)
+        if m == 0 || n == 0 || k == 0 { return out }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let w_ptr = ctx.ensure_weight_ptr(mut c, w.key, w_raw)?
+            let xp: u64 = 0
+            check_mtl("upload x", MetalFfi.upload_f32(ctx.raw, x, mut xp))?
+            let op: u64 = 0
+            check_mtl("alloc out", MetalFfi.alloc(ctx.raw, m * n * 4, mut op))?
+            metal_invalidate_x_bf16(mut c)
+            ctx.run_linear_ptrs(mut c, xp, m, k, w_ptr, w.dtype, n, w.scale, op, 1.0, 0.0)?
+            if bias is .Some(bv) {
+                let bp: u64 = 0
+                check_mtl("upload bias", MetalFfi.upload_f32(ctx.raw, bv, mut bp))?
+                let total = (m * n).to_u32()
+                let b_bufs: [u64; 2] = [op, bp]
+                let b_p: [u32; 2] = [m.to_u32(), n.to_u32()]
+                check_mtl("add_bias_f32", MetalFfi.dispatch(ctx.raw, K_ADD_BIAS, (total + 255) / 256, 1, 1, 256, 1, 1, b_bufs, b_p))?
+                MetalFfi.free_buf(ctx.raw, bp)
+            }
+            check_mtl("download out", MetalFfi.download_f32(ctx.raw, op, mut out))?
+            MetalFfi.free_buf(ctx.raw, xp)
+            MetalFfi.free_buf(ctx.raw, op)
+            metal_invalidate_x_bf16(mut c)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+        out
+    }
+
+    fn matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fails { TensorError } {
+        if a.len() != m * k || b.len() != n * k {
+            fail TensorError { message: "metal matmul_nt shape mismatch" }
+        }
+        let out = Vec.filled(m * n, 0.0f32)
+        if m == 0 || n == 0 || k == 0 { return out }
+        let ap: u64 = 0
+        let bp: u64 = 0
+        let cp: u64 = 0
+        check_mtl("upload a", MetalFfi.upload_f32(ctx.raw, a, mut ap))?
+        check_mtl("upload b", MetalFfi.upload_f32(ctx.raw, b, mut bp))?
+        check_mtl("alloc c", MetalFfi.alloc(ctx.raw, m * n * 4, mut cp))?
+        check_mtl("mps sgemm_nt", MetalFfi.sgemm_nt(ctx.raw, ap, bp, cp, m.to_u32(), n.to_u32(), k.to_u32(), 1.0, 0.0))?
+        check_mtl("download c", MetalFfi.download_f32(ctx.raw, cp, mut out))?
+        MetalFfi.free_buf(ctx.raw, ap)
+        MetalFfi.free_buf(ctx.raw, bp)
+        MetalFfi.free_buf(ctx.raw, cp)
+        out
+    }
+
+    fn attention_gqa_128(
+        q: [f32],
+        k: [f32],
+        v: [f32],
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        mask: Option<[u8]>,
+        causal: bool,
+        gate: Option<[f32]>,
+    ) -> Vec<f32> fails { TensorError } {
+        let out_len = seq_len * n_heads * 128
+        let out = Vec.filled(out_len, 0.0f32)
+        if seq_len == 0 { return out }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let qp: u64 = 0
+            let kp: u64 = 0
+            let vp: u64 = 0
+            let op: u64 = 0
+            check_mtl("upload q", MetalFfi.upload_f32(ctx.raw, q, mut qp))?
+            check_mtl("upload k", MetalFfi.upload_f32(ctx.raw, k, mut kp))?
+            check_mtl("upload v", MetalFfi.upload_f32(ctx.raw, v, mut vp))?
+            check_mtl("alloc out", MetalFfi.alloc(ctx.raw, out_len * 4, mut op))?
+            let mp: u64 = 0
+            let has_mask: u32 = 0
+            if mask is .Some(ms) {
+                check_mtl("upload mask", MetalFfi.upload_u8(ctx.raw, ms, mut mp))?
+                has_mask = 1
+            }
+            let gp: u64 = 0
+            let has_gate: u32 = 0
+            if gate is .Some(gs) {
+                check_mtl("upload gate", MetalFfi.upload_f32(ctx.raw, gs, mut gp))?
+                has_gate = 1
+            }
+            ctx.run_attention_buf(mut c, qp, kp, vp, 1, seq_len, n_heads, n_kv_heads, mp, has_mask, causal, gp, has_gate, op)?
+            check_mtl("download attn", MetalFfi.download_f32(ctx.raw, op, mut out))?
+            MetalFfi.free_buf(ctx.raw, qp)
+            MetalFfi.free_buf(ctx.raw, kp)
+            MetalFfi.free_buf(ctx.raw, vp)
+            MetalFfi.free_buf(ctx.raw, op)
+            if mp != 0 { MetalFfi.free_buf(ctx.raw, mp) }
+            if gp != 0 { MetalFfi.free_buf(ctx.raw, gp) }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+        out
+    }
+
+    fn clear_cache() -> () {
+        let c = take_metal_cache(cache)
+        ctx.free_weight_bias_caches(mut c)
+        put_metal_cache(cache, move c)
+    }
+
+    fn upload_f32(data: [f32]) -> BufId fails { TensorError } {
+        let p: u64 = 0
+        check_mtl("upload_f32", MetalFfi.upload_f32(ctx.raw, data, mut p))?
+        let c = take_metal_cache(cache)
+        let id = c.next_id
+        c.next_id += 1
+        c.bufs.insert(id, MetalBuf { ptr: p, bytes: data.len() * 4 })
+        put_metal_cache(cache, move c)
+        BufId { id }
+    }
+
+    fn upload_u8(data: [u8]) -> BufId fails { TensorError } {
+        let p: u64 = 0
+        check_mtl("upload_u8", MetalFfi.upload_u8(ctx.raw, data, mut p))?
+        let c = take_metal_cache(cache)
+        let id = c.next_id
+        c.next_id += 1
+        c.bufs.insert(id, MetalBuf { ptr: p, bytes: data.len() })
+        put_metal_cache(cache, move c)
+        BufId { id }
+    }
+
+    fn alloc_f32(len: u64) -> BufId fails { TensorError } {
+        let nbytes = if len * 4 < 4 { 4 } else { len * 4 }
+        let p: u64 = 0
+        check_mtl("alloc_f32", MetalFfi.alloc(ctx.raw, nbytes, mut p))?
+        let c = take_metal_cache(cache)
+        let id = c.next_id
+        c.next_id += 1
+        c.bufs.insert(id, MetalBuf { ptr: p, bytes: nbytes })
+        put_metal_cache(cache, move c)
+        BufId { id }
+    }
+
+    fn download_f32(id: BufId, len: u64) -> Vec<f32> fails { TensorError } {
+        let c = take_metal_cache(cache)
+        let res: Result<u64, TensorError> = try metal_get_buf(c, id)
+        put_metal_cache(cache, move c)
+        let p = res?
+        let out = Vec.filled(len, 0.0f32)
+        if len > 0 {
+            check_mtl("download_f32", MetalFfi.download_f32(ctx.raw, p, mut out))?
+        }
+        out
+    }
+
+    fn free_buf(id: BufId) -> () {
+        let c = take_metal_cache(cache)
+        if c.bufs.remove(id.id) is .Some(b) {
+            if c.last_x_bf16_ptr == b.ptr {
+                metal_invalidate_x_bf16(mut c)
+            }
+            MetalFfi.free_buf(ctx.raw, b.ptr)
+        }
+        put_metal_cache(cache, move c)
+    }
+
+    fn linear_buf(
+        x: BufId,
+        m: u64,
+        k: u64,
+        w: WeightSpec,
+        w_raw: [u8],
+        bias_key: Option<str>,
+        bias_vals: Option<[f32]>,
+        out: BufId,
+    ) fails { TensorError } {
+        let n = w.out_features
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let op = metal_get_buf(c, out)?
+            let wp = ctx.ensure_weight_ptr(mut c, w.key, w_raw)?
+            if c.last_x_bf16_ptr == op {
+                metal_invalidate_x_bf16(mut c)
+            }
+            ctx.run_linear_ptrs(mut c, xp, m, k, wp, w.dtype, n, w.scale, op, 1.0, 0.0)?
+            if bias_key is .Some(bk) {
+                let b_ptr = match bias_vals {
+                    .Some(bv) => ctx.ensure_bias_ptr(mut c, bk, bv)?,
+                    .None => ctx.ensure_bias_ptr(mut c, bk, [])?,
+                }
+                let total = (m * n).to_u32()
+                let b_bufs: [u64; 2] = [op, b_ptr]
+                let b_p: [u32; 2] = [m.to_u32(), n.to_u32()]
+                check_mtl("add_bias_f32", MetalFfi.dispatch(ctx.raw, K_ADD_BIAS, (total + 255) / 256, 1, 1, 256, 1, 1, b_bufs, b_p))?
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn matmul_nt_buf(a: BufId, m: u64, k: u64, b: BufId, n: u64, out: BufId) fails { TensorError } {
+        if m == 0 || n == 0 || k == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let ap = metal_get_buf(c, a)?
+            let bp = metal_get_buf(c, b)?
+            let op = metal_get_buf(c, out)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            check_mtl("mps matmul_nt_buf", MetalFfi.sgemm_nt(ctx.raw, ap, bp, op, m.to_u32(), n.to_u32(), k.to_u32(), 1.0, 0.0))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn linear_lora_add_buf(
+        x: BufId,
+        m: u64,
+        k: u64,
+        a_key: str,
+        a_raw: [u8],
+        a_dtype: safetensors.DType,
+        b_key: str,
+        b_raw: [u8],
+        b_dtype: safetensors.DType,
+        rank: u64,
+        out_features: u64,
+        scale: f32,
+        out: BufId,
+    ) fails { TensorError } {
+        if m == 0 || rank == 0 || out_features == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let op = metal_get_buf(c, out)?
+            let ap = ctx.ensure_weight_ptr(mut c, a_key, a_raw)?
+            let bp = ctx.ensure_weight_ptr(mut c, b_key, b_raw)?
+            let st = ctx.ensure_scratch(c.scratch_lora_tmp, m * rank * 4)?
+            c.scratch_lora_tmp = st
+            ctx.run_linear_ptrs(mut c, xp, m, k, ap, a_dtype, rank, 1.0, c.scratch_lora_tmp.ptr, 1.0, 0.0)?
+            // tmp buffer changed: invalidate cached x_bf16 before B GEMM.
+            metal_invalidate_x_bf16(mut c)
+            ctx.run_linear_ptrs(mut c, c.scratch_lora_tmp.ptr, m, rank, bp, b_dtype, out_features, 1.0, op, scale, 1.0)?
+            metal_invalidate_x_bf16(mut c)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn attention_gqa_128_buf(
+        q: BufId,
+        k: BufId,
+        v: BufId,
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        mask: Option<BufId>,
+        causal: bool,
+        gate: Option<BufId>,
+        out: BufId,
+    ) fails { TensorError } {
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let qp = metal_get_buf(c, q)?
+            let kp = metal_get_buf(c, k)?
+            let vp = metal_get_buf(c, v)?
+            let op = metal_get_buf(c, out)?
+            let mp: u64 = match mask {
+                .Some(mid) => metal_get_buf(c, mid)?,
+                .None => 0,
+            }
+            let has_mask: u32 = if mask is .Some(_) { 1 } else { 0 }
+            let gp: u64 = match gate {
+                .Some(gid) => metal_get_buf(c, gid)?,
+                .None => 0,
+            }
+            let has_gate: u32 = if gate is .Some(_) { 1 } else { 0 }
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            ctx.run_attention_buf(mut c, qp, kp, vp, 1, seq_len, n_heads, n_kv_heads, mp, has_mask, causal, gp, has_gate, op)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn attention_gqa_128_batched_buf(
+        q: BufId,
+        k: BufId,
+        v: BufId,
+        batch: u64,
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        gate: Option<BufId>,
+        out: BufId,
+    ) fails { TensorError } {
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let qp = metal_get_buf(c, q)?
+            let kp = metal_get_buf(c, k)?
+            let vp = metal_get_buf(c, v)?
+            let op = metal_get_buf(c, out)?
+            let gp: u64 = match gate {
+                .Some(gid) => metal_get_buf(c, gid)?,
+                .None => 0,
+            }
+            let has_gate: u32 = if gate is .Some(_) { 1 } else { 0 }
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            ctx.run_attention_buf(mut c, qp, kp, vp, batch, seq_len, n_heads, n_kv_heads, 0, 0, false, gp, has_gate, op)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn rms_norm_buf(x: BufId, rows: u64, dim: u64, w: BufId, eps: f32, offset_one: bool, out: BufId) fails { TensorError } {
+        if rows == 0 || dim == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let wp = metal_get_buf(c, w)?
+            let op = metal_get_buf(c, out)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 3] = [xp, wp, op]
+            let off_u: u32 = if offset_one { 1 } else { 0 }
+            let params: [u32; 4] = [rows.to_u32(), dim.to_u32(), eps.to_bits(), off_u]
+            check_mtl("rms_norm_f32", MetalFfi.dispatch(ctx.raw, K_RMS_NORM, rows.to_u32(), 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn adaln_mod_buf(x: BufId, rows: u64, dim: u64, mod_buf: BufId, scale_off: u64, shift_off: u64, out: BufId) fails { TensorError } {
+        let total = rows * dim
+        if total == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let mp = metal_get_buf(c, mod_buf)?
+            let op = metal_get_buf(c, out)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 3] = [xp, mp, op]
+            let params: [u32; 4] = [rows.to_u32(), dim.to_u32(), scale_off.to_u32(), shift_off.to_u32()]
+            let gx = ((total + 255) / 256).to_u32()
+            check_mtl("adaln_mod_f32", MetalFfi.dispatch(ctx.raw, K_ADALN_MOD, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn gated_residual_add_buf(dst: BufId, src: BufId, rows: u64, dim: u64, mod_buf: BufId, gate_off: u64) fails { TensorError } {
+        let total = rows * dim
+        if total == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let dp = metal_get_buf(c, dst)?
+            let sp = metal_get_buf(c, src)?
+            let mp = metal_get_buf(c, mod_buf)?
+            if c.last_x_bf16_ptr == dp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 3] = [dp, sp, mp]
+            let params: [u32; 3] = [rows.to_u32(), dim.to_u32(), gate_off.to_u32()]
+            let gx = ((total + 255) / 256).to_u32()
+            check_mtl("gated_residual_add_f32", MetalFfi.dispatch(ctx.raw, K_GATED_RES, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn add_inplace_buf(dst: BufId, src: BufId, len: u64) fails { TensorError } {
+        if len == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let dp = metal_get_buf(c, dst)?
+            let sp = metal_get_buf(c, src)?
+            if c.last_x_bf16_ptr == dp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 2] = [dp, sp]
+            let params: [u32; 1] = [len.to_u32()]
+            let gx = ((len + 255) / 256).to_u32()
+            check_mtl("add_inplace_f32", MetalFfi.dispatch(ctx.raw, K_ADD_INPLACE, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn swiglu_inplace_buf(gate_and_out: BufId, up: BufId, len: u64) fails { TensorError } {
+        if len == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let gp = metal_get_buf(c, gate_and_out)?
+            let up_p = metal_get_buf(c, up)?
+            if c.last_x_bf16_ptr == gp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 2] = [gp, up_p]
+            let params: [u32; 1] = [len.to_u32()]
+            let gx = ((len + 255) / 256).to_u32()
+            check_mtl("swiglu_inplace_f32", MetalFfi.dispatch(ctx.raw, K_SWIGLU_INPLACE, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn gelu_tanh_inplace_buf(x: BufId, len: u64) fails { TensorError } {
+        if len == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            if c.last_x_bf16_ptr == xp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 1] = [xp]
+            let params: [u32; 1] = [len.to_u32()]
+            let gx = ((len + 255) / 256).to_u32()
+            check_mtl("gelu_tanh_inplace_f32", MetalFfi.dispatch(ctx.raw, K_GELU_TANH_INPLACE, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn silu_inplace_buf(x: BufId, len: u64) fails { TensorError } {
+        if len == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            if c.last_x_bf16_ptr == xp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 1] = [xp]
+            let params: [u32; 1] = [len.to_u32()]
+            let gx = ((len + 255) / 256).to_u32()
+            check_mtl("silu_inplace_f32", MetalFfi.dispatch(ctx.raw, K_SILU_INPLACE, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn rope_1d_neox_apply_buf(x: BufId, cos_buf: BufId, sin_buf: BufId, seq_len: u64, n_heads: u64, head_dim: u64) fails { TensorError } {
+        let total = seq_len * n_heads * (head_dim / 2)
+        if total == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let cp = metal_get_buf(c, cos_buf)?
+            let sp = metal_get_buf(c, sin_buf)?
+            if c.last_x_bf16_ptr == xp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 3] = [xp, cp, sp]
+            let params: [u32; 3] = [seq_len.to_u32(), n_heads.to_u32(), head_dim.to_u32()]
+            let gx = ((total + 255) / 256).to_u32()
+            check_mtl("rope_1d_neox_apply_f32", MetalFfi.dispatch(ctx.raw, K_ROPE_1D, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn rope_3d_interleaved_apply_buf(x: BufId, cos_buf: BufId, sin_buf: BufId, seq_len: u64, n_heads: u64, head_dim: u64) fails { TensorError } {
+        let total = seq_len * n_heads * (head_dim / 2)
+        if total == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let cp = metal_get_buf(c, cos_buf)?
+            let sp = metal_get_buf(c, sin_buf)?
+            if c.last_x_bf16_ptr == xp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 3] = [xp, cp, sp]
+            let params: [u32; 3] = [seq_len.to_u32(), n_heads.to_u32(), head_dim.to_u32()]
+            let gx = ((total + 255) / 256).to_u32()
+            check_mtl("rope_3d_interleaved_apply_f32", MetalFfi.dispatch(ctx.raw, K_ROPE_3D, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn channel_rms_norm_chw_buf(x: BufId, gamma: BufId, ch: u64, h: u64, w: u64, apply_silu: bool, out: BufId) fails { TensorError } {
+        let hw = h * w
+        if ch == 0 || hw == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let gp = metal_get_buf(c, gamma)?
+            let op = metal_get_buf(c, out)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 3] = [xp, gp, op]
+            let s_u: u32 = if apply_silu { 1 } else { 0 }
+            let params: [u32; 4] = [ch.to_u32(), h.to_u32(), w.to_u32(), s_u]
+            let gx = ((hw + 255) / 256).to_u32()
+            check_mtl("channel_rms_norm_chw_f32", MetalFfi.dispatch(ctx.raw, K_CH_RMS_NORM, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn im2col_3x3_pad1_tile_buf(x: BufId, ch: u64, h: u64, w: u64, y0: u64, tile_h: u64, out_cols: BufId) fails { TensorError } {
+        let total = tile_h * w * ch * 9
+        if total == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let op = metal_get_buf(c, out_cols)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 2] = [xp, op]
+            let params: [u32; 5] = [ch.to_u32(), h.to_u32(), w.to_u32(), y0.to_u32(), tile_h.to_u32()]
+            let gx = ((total + 255) / 256).to_u32()
+            check_mtl("im2col_3x3_pad1_tile_f32", MetalFfi.dispatch(ctx.raw, K_IM2COL, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn col_out_to_chw_tile_bias_buf(y_tile: BufId, bias: BufId, out_c: u64, h: u64, w: u64, y0: u64, tile_h: u64, out_chw: BufId) fails { TensorError } {
+        let total = tile_h * w * out_c
+        if total == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let yp = metal_get_buf(c, y_tile)?
+            let bp = metal_get_buf(c, bias)?
+            let op = metal_get_buf(c, out_chw)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 3] = [yp, bp, op]
+            let params: [u32; 5] = [out_c.to_u32(), h.to_u32(), w.to_u32(), y0.to_u32(), tile_h.to_u32()]
+            let gx = ((total + 255) / 256).to_u32()
+            check_mtl("col_out_to_chw_tile_bias_f32", MetalFfi.dispatch(ctx.raw, K_COL_OUT, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn chw_to_hwc_buf(x: BufId, ch: u64, hw: u64, out_hwc: BufId) fails { TensorError } {
+        let total = ch * hw
+        if total == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let op = metal_get_buf(c, out_hwc)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 2] = [xp, op]
+            let params: [u32; 2] = [ch.to_u32(), hw.to_u32()]
+            let gx = ((total + 255) / 256).to_u32()
+            check_mtl("chw_to_hwc_f32", MetalFfi.dispatch(ctx.raw, K_CHW_TO_HWC, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn nearest_upsample_2x_chw_buf(x: BufId, ch: u64, h: u64, w: u64, out: BufId) fails { TensorError } {
+        let total = ch * h * 2 * w * 2
+        if total == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let op = metal_get_buf(c, out)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 2] = [xp, op]
+            let params: [u32; 3] = [ch.to_u32(), h.to_u32(), w.to_u32()]
+            let gx = ((total + 255) / 256).to_u32()
+            check_mtl("nearest_upsample_2x_chw_f32", MetalFfi.dispatch(ctx.raw, K_UPSAMPLE_2X, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn has_cached_weight(key: str) -> bool {
+        let c = take_metal_cache(cache)
+        let found = c.weights.lookup(key) is .Some(_)
+        put_metal_cache(cache, move c)
+        found
+    }
+
+    fn has_cached_bias(key: str) -> bool {
+        let c = take_metal_cache(cache)
+        let found = c.biases.lookup(key) is .Some(_)
+        put_metal_cache(cache, move c)
+        found
+    }
+
+    fn write_f32_buf(dst: BufId, data: [f32]) fails { TensorError } {
+        if data.is_empty() { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let dp = metal_get_buf(c, dst)?
+            if c.last_x_bf16_ptr == dp { metal_invalidate_x_bf16(mut c) }
+            check_mtl("write_f32_buf", MetalFfi.write_f32(ctx.raw, dp, data))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn write_u8_buf(dst: BufId, data: [u8]) fails { TensorError } {
+        if data.is_empty() { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let dp = metal_get_buf(c, dst)?
+            check_mtl("write_u8_buf", MetalFfi.write_u8(ctx.raw, dp, data))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn copy_f32_slice_buf(src: BufId, src_off: u64, dst: BufId, dst_off: u64, len: u64) fails { TensorError } {
+        if len == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let sp = metal_get_buf(c, src)?
+            let dp = metal_get_buf(c, dst)?
+            if c.last_x_bf16_ptr == dp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 2] = [sp, dp]
+            let params: [u32; 3] = [src_off.to_u32(), dst_off.to_u32(), len.to_u32()]
+            let gx = ((len + 255) / 256).to_u32()
+            check_mtl("copy_slice_f32", MetalFfi.dispatch(ctx.raw, K_COPY_SLICE, gx, 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn rms_norm_weighted_buf(x: BufId, rows: u64, dim: u64, w_key: str, w_vals: [f32], eps: f32, offset_one: bool, out: BufId) fails { TensorError } {
+        if rows == 0 || dim == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            let op = metal_get_buf(c, out)?
+            let wp = ctx.ensure_bias_ptr(mut c, w_key, w_vals)?
+            if c.last_x_bf16_ptr == op { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 3] = [xp, wp, op]
+            let off_u: u32 = if offset_one { 1 } else { 0 }
+            let params: [u32; 4] = [rows.to_u32(), dim.to_u32(), eps.to_bits(), off_u]
+            check_mtl("rms_norm_weighted_buf", MetalFfi.dispatch(ctx.raw, K_RMS_NORM, rows.to_u32(), 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+
+    fn softmax_rows_inplace_buf(x: BufId, rows: u64, cols: u64, scale: f32) fails { TensorError } {
+        if rows == 0 || cols == 0 { return }
+        let c = take_metal_cache(cache)
+        let run_err: Option<TensorError> = try {
+            let xp = metal_get_buf(c, x)?
+            if c.last_x_bf16_ptr == xp { metal_invalidate_x_bf16(mut c) }
+            let bufs: [u64; 1] = [xp]
+            let params: [u32; 3] = [rows.to_u32(), cols.to_u32(), scale.to_bits()]
+            check_mtl("softmax_rows_f32", MetalFfi.dispatch(ctx.raw, K_SOFTMAX_ROWS, rows.to_u32(), 1, 1, 256, 1, 1, bufs, params))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+    }
+}

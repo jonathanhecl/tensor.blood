@@ -43,7 +43,8 @@ test "cuda parity linear F32, BF16, F8_E4M3 with bias and matmul_nt" {
         ref_mnt = tensor.TensorBackend.matmul_nt(x, m, k, w_f32, n)?
     }
 
-    provide { std.Unsafe, tensor.CudaFfi } {
+    provide { std.Unsafe, tensor.CudaFfi, tensor.MetalFfi } {
+        if tensor.platform_os() == tensor.OS_MACOS { return }
         let ctx = tensor.CudaContext.open()?
         let cache = tensor.CudaContext.new_cache()
         defer ctx.close(move cache)
@@ -86,7 +87,8 @@ test "cuda parity flash_attn_128 causal+mask and bidirectional GQA+mask+gate" {
         ref_bidir = tensor.TensorBackend.attention_gqa_128(q, k, v, seq, nh, nkvh, .Some(mask), false, .Some(gate))?
     }
 
-    provide { std.Unsafe, tensor.CudaFfi } {
+    provide { std.Unsafe, tensor.CudaFfi, tensor.MetalFfi } {
+        if tensor.platform_os() == tensor.OS_MACOS { return }
         let ctx = tensor.CudaContext.open()?
         let cache = tensor.CudaContext.new_cache()
         defer ctx.close(move cache)
@@ -208,7 +210,8 @@ test "cuda parity all resident BufId PTX kernels vs CpuRef" {
         run_resident_ops_suite()?
     }
 
-    provide { std.Unsafe, tensor.CudaFfi } {
+    provide { std.Unsafe, tensor.CudaFfi, tensor.MetalFfi } {
+        if tensor.platform_os() == tensor.OS_MACOS { return }
         let ctx = tensor.CudaContext.open()?
         let cache = tensor.CudaContext.new_cache()
         defer ctx.close(move cache)
@@ -311,7 +314,8 @@ test "cuda parity v0.3 tiled flash_attn_128, softmax, copy_slice, and cached rms
         run_v03_suite()?
     }
 
-    provide { std.Unsafe, tensor.CudaFfi } {
+    provide { std.Unsafe, tensor.CudaFfi, tensor.MetalFfi } {
+        if tensor.platform_os() == tensor.OS_MACOS { return }
         let ctx = tensor.CudaContext.open()?
         let cache = tensor.CudaContext.new_cache()
         defer ctx.close(move cache)
@@ -404,7 +408,8 @@ test "cuda parity v0.4 vec4 bf16/fp8, bf16 LoRA, and Tensor Core GQA attention" 
         run_v04_suite()?
     }
 
-    provide { std.Unsafe, tensor.CudaFfi } {
+    provide { std.Unsafe, tensor.CudaFfi, tensor.MetalFfi } {
+        if tensor.platform_os() == tensor.OS_MACOS { return }
         let ctx = tensor.CudaContext.open()?
         let cache = tensor.CudaContext.new_cache()
         defer ctx.close(move cache)

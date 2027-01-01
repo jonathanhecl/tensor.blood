@@ -5,11 +5,11 @@
 /// transformer blocks and VAE layers run in VRAM without per-op PCIe round-trips or syncs.
 namespace tensor
 
-/// Linux dynamic-loading and indirect C-call surface for CUDA Driver + cuBLAS.
-@target(os: "linux")
+/// Cross-platform dynamic-loading and indirect C-call surface for CUDA Driver + cuBLAS.
 pub shareable extern service CudaFfi {
-    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
-    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn os_kind() -> i32 = "tb_os_kind";
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "tb_dlopen";
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "tb_dlsym";
     fn copy_args(to: u64, @ptr from: [u64], size: u64) -> u64 = "memcpy";
     @indirect fn nothing(f: u64) -> i32;
     @indirect fn flags(f: u64, a: u32) -> i32;
@@ -2348,16 +2348,33 @@ priv fn load_kernel(find_fn: u64, module: u64, label: str) -> u64 needs { CudaFf
 
 /// Initializes CUDA device 0, creates a cuBLAS handle, and JIT-loads all embedded PTX kernels.
 pub fn CudaContext.open() -> CudaContext needs { CudaFfi } fails { TensorError } {
-    let cu = CudaFfi.dlopen(c"libcuda.so.1", 2)
-    if cu == 0 {
-        fail TensorError { message: "libcuda.so.1 not found" }
-    }
-    let blas_lib = CudaFfi.dlopen(c"libcublas.so.13", 2)
-    if blas_lib == 0 {
-        blas_lib = CudaFfi.dlopen(c"/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.13", 2)
-    }
-    if blas_lib == 0 {
-        fail TensorError { message: "libcublas.so.13 not found" }
+    let os = CudaFfi.os_kind()
+    let cu: u64 = 0
+    let blas_lib: u64 = 0
+    if os == 3 {
+        cu = CudaFfi.dlopen(c"nvcuda.dll", 0)
+        if cu == 0 {
+            fail TensorError { message: "nvcuda.dll not found" }
+        }
+        blas_lib = CudaFfi.dlopen(c"cublas64_13.dll", 0)
+        if blas_lib == 0 {
+            blas_lib = CudaFfi.dlopen(c"cublas64_12.dll", 0)
+        }
+        if blas_lib == 0 {
+            fail TensorError { message: "cublas64_13.dll / cublas64_12.dll not found" }
+        }
+    } else {
+        cu = CudaFfi.dlopen(c"libcuda.so.1", 2)
+        if cu == 0 {
+            fail TensorError { message: "libcuda.so.1 not found" }
+        }
+        blas_lib = CudaFfi.dlopen(c"libcublas.so.13", 2)
+        if blas_lib == 0 {
+            blas_lib = CudaFfi.dlopen(c"/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.13", 2)
+        }
+        if blas_lib == 0 {
+            fail TensorError { message: "libcublas.so.13 not found" }
+        }
     }
 
     check_cu("cuInit", CudaFfi.flags(find_sym(cu, c"cuInit", "cuInit")?, 0))?

@@ -1,0 +1,32 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blas"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:e821f63f0100759741cb53d0e8f6392ffcf55c015cd89cbdc577b63c509ca15f"
+      path: "pkg/blas"
+    }
+    LockedDep {
+      name: "safetensors"
+      url: "https://github.com/jonathanhecl/blood-safetensors.git"
+      version: "0.1.0"
+      commit: "9b58f6b518c1399a354a53f88d569120deaf983d"
+      hash: "blake3:486fcc0cd7cb83177a09aef23655148b8da78d71fe3f0b92d48762ddf607ef2c"
+      path: "safetensors"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:1d51e4a7b07146efa5da59b147a654fb5365c3b8f05d533f193259522ed531b1"
+      path: "pkg/verify"
+      test_only: true
+    }
+  ]
+}
