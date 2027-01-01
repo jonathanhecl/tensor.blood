@@ -2,13 +2,13 @@
 
 <img src="assets/banner.svg" alt="tensor.blood" width="540">
 
-**Pure-Blood dense tensor math primitives and pluggable `TensorBackend` service** for diffusion and vision models (built for [`krea2.blood`](https://github.com/jonathanhecl/krea2.blood)).
+**Pure-Blood dense tensor math primitives and GPU-resident `TensorBackend` service** for diffusion and vision models (built for [`krea2.blood`](https://github.com/jonathanhecl/krea2.blood)).
 
 <p>
   <img src="https://img.shields.io/badge/Blood-0.0.30-dc1f3a?style=flat-square" alt="Blood 0.0.30">
   <img src="https://img.shields.io/badge/Pure_Blood-100%25-9b1128?style=flat-square" alt="Pure Blood 100%">
-  <img src="https://img.shields.io/badge/Kernels-Embedded_PTX-ff4d67?style=flat-square" alt="Embedded PTX">
-  <img src="https://img.shields.io/badge/cuBLAS-Dynamic_FFI-dc1f3a?style=flat-square" alt="Dynamic cuBLAS FFI">
+  <img src="https://img.shields.io/badge/Kernels-25_PTX_Kernels-ff4d67?style=flat-square" alt="25 PTX Kernels">
+  <img src="https://img.shields.io/badge/cuBLAS-Tensor_Core_GQA-dc1f3a?style=flat-square" alt="cuBLAS Tensor Core GQA">
   <img src="https://img.shields.io/badge/Parity-CpuRef_Verified-9b1128?style=flat-square" alt="CpuRef Parity Verified">
 </p>
 
@@ -23,10 +23,10 @@
 | File | Purpose |
 | --- | --- |
 | `ops.blood` | `WeightSpec`, dtype decoders/encoders (`F32`, `BF16`, `F8_E4M3` + scale), norms, activations, 1D/3D RoPE, sinusoidal timestep embedding, causal Conv3d slice extraction, `im2col`, nearest upsampling, and deterministic Box-Muller RNG. |
-| `backend.blood` | `TensorBackend` service (`linear`, `matmul_nt`, `attention_gqa_128`, `clear_cache`), zero-copy `linear_mapped` helper over `safetensors.MappedFile`, and pure-Blood `CpuRef` layer backed by `blas.Ref`. |
-| `cuda.blood` | Dynamic Linux `CudaCublas` layer loading `libcuda.so.1` and `libcublas.so.13` via `dlopen`/`dlsym`, with 4 embedded PTX kernels and a bounded GPU raw weight cache. |
+| `backend.blood` | `TensorBackend` service with both host-slice and async GPU-resident `BufId` APIs (`linear_buf`, `linear_lora_add_buf`, `attention_gqa_128_buf`, `attention_gqa_128_batched_buf`, `rms_norm_weighted_buf`, `softmax_rows_inplace_buf`, `copy_f32_slice_buf`, `write_f32_buf`, `write_u8_buf`, `has_cached_weight`, `has_cached_bias`, `clear_cache`), zero-copy `linear_mapped_buf` over `safetensors.MappedFile`, and pure-Blood `CpuRef(CpuStore)` backed by `blas.Ref`. |
+| `cuda.blood` | Dynamic Linux `CudaCublas` layer loading `libcuda.so.1` and `libcublas.so.13` via `dlopen`/`dlsym`, with **25 embedded PTX kernels**, Tensor Core GQA attention, shared-input `BF16` activation caching, and a VRAM-aware `13.2 GB` raw weight cache with OOM auto-eviction. |
 | `ops_tests.blood` | Unit tests for all math ops and `CpuRef`. |
-| `cuda_tests.blood` | Rectangular-shape parity tests comparing `CudaCublas` against `CpuRef`. |
+| `cuda_tests.blood` | Rectangular-shape parity tests comparing `CudaCublas` against `CpuRef` across host-slice, resident `BufId`, tiled FlashAttention-2, `vec4` FP8/BF16, LoRA fusion, and Tensor Core GQA attention paths. |
 
 <p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
 
@@ -43,13 +43,14 @@
 ## CUDA / cuBLAS Backend (`cuda.blood`)
 
 - **Dynamic loading:** Opens `libcuda.so.1` and `libcublas.so.13` (fallback `/usr/local/cuda/targets/x86_64-linux/lib/libcublas.so.13`) at runtime — no CUDA Toolkit compile-time linking required.
-- **Embedded PTX kernels** (`.version 7.0`, `.target sm_70`):
-  - `f32_to_bf16` — RNE `f32 -> bf16` conversion.
-  - `f8_e4m3_to_bf16` — OCP `float8_e4m3fn` scaled decode (`* 0f7B800000 * scale`) to `bf16` matching `blood-safetensors`.
-  - `add_bias_f32` — broadcast row bias addition.
-  - `flash_attn_128` — 1-warp-per-`(q_idx, head_idx)` online-softmax attention for `head_dim = 128` with GQA, optional key-padding mask, causal masking, and fused `sigmoid(gate)`.
-- **Linear dispatch:** `BF16` and `F8_E4M3` run via `cublasGemmEx` (`CUDA_R_16BF` inputs, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` output); `F32` and `matmul_nt` run exact `cublasSgemm_v2`.
-- **VRAM cache cap:** `MAX_WEIGHT_CACHE_BYTES = 11_500_000_000` (11.5 GB) caches raw GPU weight buffers and streams overflow tensors through a reusable scratch buffer so 13 GB FP8 models fit cleanly on 16 GB GPUs.
+- **25 embedded PTX kernels** (`.version 7.0`, `.target sm_70`, validated offline with `ptxas -arch=sm_80`):
+  - **Conversion & bias:** `f32_to_bf16`, branchless 4-wide `f32_to_bf16_vec4`, `f8_e4m3_to_bf16`, branchless 4-wide `f8_e4m3_to_bf16_vec4` (`selp.u32` register-only decode), `add_bias_f32`.
+  - **Attention:** `flash_attn_128` (8-warp `.shared`-memory tiled FlashAttention-2 with causal early-stop, GQA, mask, and fused `sigmoid(gate)`), plus Tensor Core GQA attention helpers (`pack_qkv_bf16`, warp-butterfly `masked_softmax_to_bf16` using `shfl.sync.bfly.b32` in `32 B` shared memory, `unpack_attn_gate_f32`).
+  - **Resident Transformer ops:** `rms_norm_f32`, `adaln_mod_f32`, `gated_residual_add_f32`, `add_inplace_f32`, `swiglu_inplace_f32`, `silu_inplace_f32`, `gelu_tanh_inplace_f32`, `rope_1d_neox_apply_f32`, `rope_3d_interleaved_apply_f32`, `copy_slice_f32`, `softmax_rows_f32`.
+  - **Resident VAE ops:** `channel_rms_norm_chw_f32`, `im2col_3x3_pad1_tile_f32`, `col_out_to_chw_tile_bias_f32`, `chw_to_hwc_f32`, `nearest_upsample_2x_chw_f32`.
+- **Linear & LoRA dispatch:** `BF16` and `F8_E4M3` run via `cublasGemmEx` (`CUDA_R_16BF` inputs, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` output); `F32` and `matmul_nt_buf` run exact `cublasSgemm_v2`. LoRA `B` fuses `alpha = scale, beta = 1.0` directly into the GEMM call, and `last_x_bf16_ptr` caches quantized `BF16` activations across projections sharing the same input (with automatic invalidation on mutation/free).
+- **Attention dispatch:** Bidirectional `head_dim = 128` GQA with `seq_len >= 256` and `seq_len % 8 == 0` dispatches to cuBLAS `BF16` Tensor Cores (`Q_group @ K^T` -> warp-butterfly `masked_softmax_to_bf16` -> `P @ V` -> fused `sigmoid(gate)` unpack); shorter or causal sequences use the 8-warp `.shared`-memory tiled `flash_attn_128` kernel.
+- **VRAM-aware cache & eviction:** `MAX_WEIGHT_CACHE_BYTES = 13_200_000_000` (13.2 GB) paired with `cuMemGetInfo_v2` headroom checks (`256 MiB` reserve) and automatic LRU-style eviction on allocation pressure.
 - **Lifecycle:** Uses immutable `CudaContext` paired with `std.sync.Shared<std.sync.Mutex<Option<GpuCache>>>`; callers register `defer ctx.close(move cache)` to release all GPU allocations, the cuBLAS handle, and pinned host memory.
 
 <p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
@@ -74,7 +75,7 @@ blood test --release cuda_tests.blood
 
 <p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
 
-## Planned Optimizations
+## Next Optimizations
 
-- Fuse `RMSNorm`, `RoPE`, `SwiGLU`, and `im2col` directly on GPU to cut host↔device transfers.
-- Cache LoRA low-rank matrices in VRAM and explore native FP8 Tensor Core GEMMs.
+- Explore native FP8 Tensor Core GEMMs via `cublasLtMatmul` to skip `f8_e4m3 -> bf16` weight staging.
+- Fuse `adaln_mod` and `rms_norm` into a single pass over `[seq, dim]`.

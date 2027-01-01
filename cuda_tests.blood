@@ -327,3 +327,94 @@ test "cuda parity v0.3 tiled flash_attn_128, softmax, copy_slice, and cached rms
         assert max_abs_diff(r.6, g.6) < 1e-5
     }
 }
+
+priv fn run_v04_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) needs { tensor.TensorBackend } fails { tensor.TensorError } {
+    // 1. vec4 BF16 and FP8 linear_buf (m=16, k=32, n=24 — all multiples of 4)
+    //    Second call hits shared-input x_bf16 cache; third verifies mutation invalidation.
+    let m: u64 = 16
+    let k: u64 = 32
+    let n: u64 = 24
+    let x = tensor.randn_seeded(m * k, 111)
+    let w_f32 = tensor.randn_seeded(n * k, 112)
+    let w_bf16 = tensor.f32_to_bf16_le_bytes(w_f32)
+    let w_fp8 = Vec.with_capacity(n * k)
+    for i in 0..(n * k) {
+        let sign: u8 = if (i % 5) == 0 { 0x80 } else { 0x00 }
+        let mag: u8 = ((i * 11 + 7) % 60).to_u8()
+        w_fp8.push(sign | mag)
+    }
+    let bx = tensor.TensorBackend.upload_f32(x)?
+    let bo_bf16 = tensor.TensorBackend.alloc_f32(m * n)?
+    let bo_fp8 = tensor.TensorBackend.alloc_f32(m * n)?
+    let spec_bf16 = tensor.WeightSpec { key: "v4_bf16", dtype: .BF16, out_features: n, in_features: k, scale: 1.0 }
+    let spec_fp8 = tensor.WeightSpec { key: "v4_fp8", dtype: .F8E4M3, out_features: n, in_features: k, scale: 0.03125 }
+    tensor.TensorBackend.linear_buf(bx, m, k, spec_bf16, w_bf16, .None, .None, bo_bf16)?
+    tensor.TensorBackend.linear_buf(bx, m, k, spec_fp8, w_fp8, .None, .None, bo_fp8)?
+    let out_bf16 = tensor.TensorBackend.download_f32(bo_bf16, m * n)?
+    let out_fp8 = tensor.TensorBackend.download_f32(bo_fp8, m * n)?
+
+    // 2. BF16 LoRA add via cublasGemmEx alpha/beta fusion (before mutating bx)
+    let la_f32 = tensor.randn_seeded(8 * k, 113)
+    let lb_f32 = tensor.randn_seeded(n * 8, 114)
+    let base_o = tensor.randn_seeded(m * n, 115)
+    let bo_lora = tensor.TensorBackend.upload_f32(base_o)?
+    tensor.TensorBackend.linear_lora_add_buf(
+        bx, m, k,
+        "v4_la", tensor.f32_to_bf16_le_bytes(la_f32), .BF16,
+        "v4_lb", tensor.f32_to_bf16_le_bytes(lb_f32), .BF16,
+        8, n, 0.65, bo_lora,
+    )?
+    let out_lora = tensor.TensorBackend.download_f32(bo_lora, m * n)?
+
+    // Mutate bx in-place to verify x_bf16 cache invalidation on subsequent linear_buf.
+    tensor.TensorBackend.gelu_tanh_inplace_buf(bx, m * k)?
+    tensor.TensorBackend.linear_buf(bx, m, k, spec_bf16, w_bf16, .None, .None, bo_bf16)?
+    let out_bf16_after_mut = tensor.TensorBackend.download_f32(bo_bf16, m * n)?
+
+    // 3. Tensor Core GQA attention (seq=264 >= 256 and % 8 == 0, nh=8, nkvh=2, masked + gated)
+    let seq: u64 = 264
+    let nh: u64 = 8
+    let nkvh: u64 = 2
+    let q = tensor.randn_seeded(seq * nh * 128, 121)
+    let kv_k = tensor.randn_seeded(seq * nkvh * 128, 122)
+    let kv_v = tensor.randn_seeded(seq * nkvh * 128, 123)
+    let gate = tensor.randn_seeded(seq * nh * 128, 124)
+    let mask = Vec.filled(seq, 1u8)
+    mask[0] = 0u8
+    mask[31] = 0u8
+    mask[128] = 0u8
+    mask[263] = 0u8
+    let bq = tensor.TensorBackend.upload_f32(q)?
+    let bk = tensor.TensorBackend.upload_f32(kv_k)?
+    let bv = tensor.TensorBackend.upload_f32(kv_v)?
+    let bg = tensor.TensorBackend.upload_f32(gate)?
+    let bm = tensor.TensorBackend.upload_u8(mask)?
+    let bo_a = tensor.TensorBackend.alloc_f32(seq * nh * 128)?
+    tensor.TensorBackend.attention_gqa_128_buf(bq, bk, bv, seq, nh, nkvh, .Some(bm), false, .Some(bg), bo_a)?
+    let out_attn = tensor.TensorBackend.download_f32(bo_a, seq * nh * 128)?
+
+    tensor.TensorBackend.clear_cache()
+    (out_bf16, out_fp8, out_lora, out_bf16_after_mut, out_attn)
+}
+
+test "cuda parity v0.4 vec4 bf16/fp8, bf16 LoRA, and Tensor Core GQA attention" {
+    let cpu_store = tensor.CpuStore.new()
+    defer tensor.CpuStore.release(move cpu_store)
+    let r: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = provide { tensor.CpuRef(cpu_store) } {
+        run_v04_suite()?
+    }
+
+    provide { std.Unsafe, tensor.CudaFfi } {
+        let ctx = tensor.CudaContext.open()?
+        let cache = tensor.CudaContext.new_cache()
+        defer ctx.close(move cache)
+        let g: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = provide { tensor.CudaCublas(ctx, cache) } {
+            run_v04_suite()?
+        }
+        assert max_abs_diff(r.0, g.0) < 0.08
+        assert max_abs_diff(r.1, g.1) < 0.08
+        assert max_abs_diff(r.2, g.2) < 0.15
+        assert max_abs_diff(r.3, g.3) < 0.08
+        assert max_abs_diff(r.4, g.4) < 1.5e-2
+    }
+}
