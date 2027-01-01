@@ -3643,6 +3643,36 @@ pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Opt
         found
     }
 
+    fn preload_weight(key: str, raw: [u8]) -> bool fails { TensorError } {
+        if key.is_empty() || raw.is_empty() { return false }
+        let c = take_gpu_cache(cache)
+        let cached = false
+        if c.weights.lookup(key) is .Some(_) {
+            cached = true
+        } else {
+            let w_bytes = raw.len()
+            if c.cached_bytes + w_bytes <= MAX_WEIGHT_CACHE_BYTES && ctx.has_vram_for_cache(w_bytes) {
+                let p: u64 = 0
+                let ok: bool = try {
+                    check_cu("cuMemAlloc_v2(preload)", CudaFfi.get_u64_for(ctx.mem_alloc, mut p, w_bytes))?
+                    check_cu("cuMemcpyHtoD_v2(preload)", CudaFfi.htod_u8(ctx.htod, p, raw, w_bytes))?
+                    true
+                } catch {
+                    TensorError { .. } => false,
+                }
+                if ok {
+                    c.weights.insert(key.clone(), CachedWeight { ptr: p, bytes: w_bytes })
+                    c.cached_bytes += w_bytes
+                    cached = true
+                } else if p != 0 {
+                    let _ = CudaFfi.number(ctx.mem_free, p)
+                }
+            }
+        }
+        put_gpu_cache(cache, move c)
+        cached
+    }
+
     fn write_f32_buf(dst: BufId, data: [f32]) fails { TensorError } {
         if data.is_empty() { return }
         check_cu("cuCtxSetCurrent", CudaFfi.number(ctx.set_context, ctx.context))?

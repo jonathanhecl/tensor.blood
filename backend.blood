@@ -141,6 +141,9 @@ pub service TensorBackend {
     fn has_cached_weight(key: str) -> bool;
     /// Returns true if a 1D bias/norm vector with `key` is already cached in backend memory.
     fn has_cached_bias(key: str) -> bool;
+    /// Preloads a raw weight tensor into backend memory cache without running compute.
+    /// Returns true if the weight is now cached, or false if caching was skipped (e.g. CPU or cache full).
+    fn preload_weight(key: str, raw: [u8]) -> bool fails { TensorError };
     /// Overwrites an existing resident `f32` buffer without allocating/freeing.
     fn write_f32_buf(dst: BufId, data: [f32]) fails { TensorError };
     /// Overwrites an existing resident `u8` buffer without allocating/freeing.
@@ -735,6 +738,7 @@ pub layer CpuRef(store: std.sync.Shared<std.sync.Mutex<Option<CpuBufStore>>>): T
 
     fn has_cached_weight(_key: str) -> bool { false }
     fn has_cached_bias(_key: str) -> bool { false }
+    fn preload_weight(_key: str, _raw: [u8]) -> bool fails { TensorError } { false }
 
     fn write_f32_buf(dst: BufId, data: [f32]) fails { TensorError } {
         let s = take_cpu_store(store)

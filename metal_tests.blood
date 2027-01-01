@@ -361,7 +361,7 @@ test "metal parity simdgroup BF16/FP8, LoRA, softmax, cached rms_norm, and seq=2
     }
 }
 
-priv fn run_mpsgraph_fast_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>) needs { tensor.TensorBackend } fails { tensor.TensorError } {
+priv fn run_mpsgraph_fast_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>, bool) needs { tensor.TensorBackend } fails { tensor.TensorError } {
     let m: u64 = 64
     let k: u64 = 128
     let n: u64 = 96
@@ -379,6 +379,8 @@ priv fn run_mpsgraph_fast_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>) needs { tens
     let bx = tensor.TensorBackend.upload_f32(x)?
     let bo_bf = tensor.TensorBackend.alloc_f32(m * n)?
     let bo_f8 = tensor.TensorBackend.alloc_f32(m * n)?
+    let _pre = tensor.TensorBackend.preload_weight("mp_bf16", w_bf16)?
+    let preloaded = tensor.TensorBackend.has_cached_weight("mp_bf16")
     tensor.TensorBackend.linear_buf(bx, m, k, spec_bf16, w_bf16, .None, .None, bo_bf)?
     tensor.TensorBackend.linear_buf(bx, m, k, spec_fp8, w_fp8, .None, .None, bo_f8)?
     let out_bf = tensor.TensorBackend.download_f32(bo_bf, m * n)?
@@ -406,7 +408,7 @@ priv fn run_mpsgraph_fast_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>) needs { tens
     let out_attn = tensor.TensorBackend.download_f32(bo, seq * nh * 128)?
 
     tensor.TensorBackend.clear_cache()
-    (out_bf, out_f8, out_attn)
+    (out_bf, out_f8, out_attn, preloaded)
 }
 
 test "metal parity MPSGraph BF16/FP8 linear and GQA attention vs CpuRef" {
@@ -414,16 +416,18 @@ test "metal parity MPSGraph BF16/FP8 linear and GQA attention vs CpuRef" {
         if tensor.platform_os() != tensor.OS_MACOS { return }
         let cpu_store = tensor.CpuStore.new()
         defer tensor.CpuStore.release(move cpu_store)
-        let r: (Vec<f32>, Vec<f32>, Vec<f32>) = provide { tensor.CpuRef(cpu_store) } {
+        let r: (Vec<f32>, Vec<f32>, Vec<f32>, bool) = provide { tensor.CpuRef(cpu_store) } {
             run_mpsgraph_fast_suite()?
         }
 
         let ctx = tensor.MetalContext.open()?
         let cache = tensor.MetalContext.new_cache()
         defer ctx.close(move cache)
-        let g: (Vec<f32>, Vec<f32>, Vec<f32>) = provide { tensor.MetalBackend(ctx, cache) } {
+        let g: (Vec<f32>, Vec<f32>, Vec<f32>, bool) = provide { tensor.MetalBackend(ctx, cache) } {
             run_mpsgraph_fast_suite()?
         }
+        assert !r.3
+        assert g.3
         assert max_abs_diff(r.0, g.0) < 0.08
         assert max_abs_diff(r.1, g.1) < 0.08
         assert max_abs_diff(r.2, g.2) < 0.02

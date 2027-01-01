@@ -1145,6 +1145,33 @@ pub layer MetalBackend(ctx: MetalContext, cache: std.sync.Shared<std.sync.Mutex<
         found
     }
 
+    fn preload_weight(key: str, raw: [u8]) -> bool fails { TensorError } {
+        if key.is_empty() || raw.is_empty() { return false }
+        let c = take_metal_cache(cache)
+        let cached = false
+        let run_err: Option<TensorError> = try {
+            if c.weights.lookup(key) is .Some(_) {
+                cached = true
+            } else {
+                let nbytes = raw.len()
+                if c.weight_bytes + nbytes <= ctx.max_weight_cache_bytes {
+                    let p: u64 = 0
+                    check_mtl("preload weight '$key'", MetalFfi.upload_u8(ctx.raw, raw, mut p))?
+                    c.weights.insert(key.clone(), MetalBuf { ptr: p, bytes: nbytes })
+                    c.weight_order.push(key.clone())
+                    c.weight_bytes += nbytes
+                    cached = true
+                }
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_metal_cache(cache, move c)
+        if run_err is .Some(e) { fail e }
+        cached
+    }
+
     fn has_cached_bias(key: str) -> bool {
         let c = take_metal_cache(cache)
         let found = c.biases.lookup(key) is .Some(_)
