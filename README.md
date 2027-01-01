@@ -1,6 +1,22 @@
-# tensor.blood
+<div align="center">
 
-Pure-Blood dense tensor math primitives and pluggable `TensorBackend` service for diffusion and vision models (built for [`krea2.blood`](https://github.com/jonathanhecl/krea2.blood)). Zero Python dependencies.
+<img src="assets/banner.svg" alt="tensor.blood" width="540">
+
+**Pure-Blood dense tensor math primitives and pluggable `TensorBackend` service** for diffusion and vision models (built for [`krea2.blood`](https://github.com/jonathanhecl/krea2.blood)).
+
+<p>
+  <img src="https://img.shields.io/badge/Blood-0.0.30-dc1f3a?style=flat-square" alt="Blood 0.0.30">
+  <img src="https://img.shields.io/badge/Pure_Blood-100%25-9b1128?style=flat-square" alt="Pure Blood 100%">
+  <img src="https://img.shields.io/badge/Kernels-Embedded_PTX-ff4d67?style=flat-square" alt="Embedded PTX">
+  <img src="https://img.shields.io/badge/cuBLAS-Dynamic_FFI-dc1f3a?style=flat-square" alt="Dynamic cuBLAS FFI">
+  <img src="https://img.shields.io/badge/Parity-CpuRef_Verified-9b1128?style=flat-square" alt="CpuRef Parity Verified">
+</p>
+
+[Architecture](#architecture) · [Operations](#supported-operations-opsblood) · [CUDA / PTX](#cuda--cublas-backend-cudablood) · [Dependencies](#dependencies) · [Build & Test](#build--test)
+
+</div>
+
+<p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
 
 ## Architecture
 
@@ -12,6 +28,8 @@ Pure-Blood dense tensor math primitives and pluggable `TensorBackend` service fo
 | `ops_tests.blood` | Unit tests for all math ops and `CpuRef`. |
 | `cuda_tests.blood` | Rectangular-shape parity tests comparing `CudaCublas` against `CpuRef`. |
 
+<p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
+
 ## Supported Operations (`ops.blood`)
 
 - **Normalization:** `rms_norm` (direct weight), `rms_norm_offset` (`weight + 1.0`), `rms_norm_heads_inplace`, `rms_norm_offset_heads_inplace`, `channel_rms_norm_chw` (`QwenImageRMS_norm`).
@@ -19,6 +37,8 @@ Pure-Blood dense tensor math primitives and pluggable `TensorBackend` service fo
 - **Embeddings & RoPE:** `rope_1d_neox_inplace` (split-half NeoX), `rope_3d_freqs` + `rope_3d_interleaved_inplace` (multi-axis `[t, h, w]`), `temb` (`[cos, sin]` sinusoidal timestep embedding).
 - **Vision / VAE helpers:** `extract_causal_conv3d_kt_last`, `im2col_3x3_pad1`, `col_out_to_chw`, `nearest_upsample_2x_chw`.
 - **RNG & Encoding:** `randn_seeded` (SplitMix64 + Box-Muller), `f32_to_le_bytes`, `f32_to_bf16_le_bytes`.
+
+<p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
 
 ## CUDA / cuBLAS Backend (`cuda.blood`)
 
@@ -31,6 +51,8 @@ Pure-Blood dense tensor math primitives and pluggable `TensorBackend` service fo
 - **Linear dispatch:** `BF16` and `F8_E4M3` run via `cublasGemmEx` (`CUDA_R_16BF` inputs, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` output); `F32` and `matmul_nt` run exact `cublasSgemm_v2`.
 - **VRAM cache cap:** `MAX_WEIGHT_CACHE_BYTES = 11_500_000_000` (11.5 GB) caches raw GPU weight buffers and streams overflow tensors through a reusable scratch buffer so 13 GB FP8 models fit cleanly on 16 GB GPUs.
 - **Lifecycle:** Uses immutable `CudaContext` paired with `std.sync.Shared<std.sync.Mutex<Option<GpuCache>>>`; callers register `defer ctx.close(move cache)` to release all GPU allocations, the cuBLAS handle, and pinned host memory.
+
+<p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
 
 ## Dependencies
 
@@ -49,6 +71,8 @@ blood test --release cuda_tests.blood
 ```
 
 `cuda_tests.blood` requires an NVIDIA GPU with `libcuda.so.1` and `libcublas.so.13`.
+
+<p align="center"><img src="assets/divider.svg" alt="" width="100%"></p>
 
 ## Planned Optimizations
 
