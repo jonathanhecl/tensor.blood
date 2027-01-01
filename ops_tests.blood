@@ -1,0 +1,166 @@
+/// Unit tests for pure-Blood tensor ops and the `CpuRef` backend.
+namespace tensor.ops_tests
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= tol
+}
+
+test "rms_norm direct and offset" {
+    let x: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let w: [f32; 2] = [2.0, 0.5]
+    let y = tensor.rms_norm(x, w, 1e-6)?
+    // row 0: mean_sq = 2.5, rms = sqrt(2.5)
+    let inv0 = 1.0 / (2.5f32 + 1e-6).sqrt()
+    assert approx(y[0], 1.0 * inv0 * 2.0, 1e-5)
+    assert approx(y[1], 2.0 * inv0 * 0.5, 1e-5)
+
+    let z = tensor.rms_norm_offset(x, w, 1e-5)?
+    let inv0_o = 1.0 / (2.5f32 + 1e-5).sqrt()
+    assert approx(z[0], 1.0 * inv0_o * 3.0, 1e-5)
+    assert approx(z[1], 2.0 * inv0_o * 1.5, 1e-5)
+}
+
+test "channel_rms_norm_chw matches F.normalize * sqrt(C) * gamma" {
+    // C=2, H=1, W=2 -> pixel 0 is (3, 4), norm=5, sqrt(2)
+    let x: [f32; 4] = [3.0, 0.0, 4.0, 2.0]
+    let g: [f32; 2] = [1.0, 0.5]
+    let y = tensor.channel_rms_norm_chw(x, g, 2, 1, 2)?
+    let s = (2.0f32).sqrt()
+    assert approx(y[0], (3.0 / 5.0) * s * 1.0, 1e-5)
+    assert approx(y[2], (4.0 / 5.0) * s * 0.5, 1e-5)
+    assert approx(y[1], 0.0, 1e-5)
+    assert approx(y[3], s * 0.5, 1e-5)
+}
+
+test "activations and temb" {
+    let a: Vec<f32> = [0.0, 1.0, -1.0]
+    tensor.silu_inplace(mut a)
+    assert approx(a[0], 0.0, 1e-6)
+    assert approx(a[1], 0.7310586, 1e-5)
+    assert approx(a[2], -0.2689414, 1e-5)
+
+    let b: Vec<f32> = [0.0, 1.0]
+    tensor.gelu_tanh_inplace(mut b)
+    assert approx(b[0], 0.0, 1e-6)
+    assert approx(b[1], 0.841192, 1e-4)
+
+    let t = tensor.temb(0.5, 4)?
+    assert t.len() == 4
+    // i=0: freq=1, arg=500 -> out[0]=cos(500), out[2]=sin(500)
+    assert approx(t[0], (500.0f32).cos(), 1e-4)
+    assert approx(t[2], (500.0f32).sin(), 1e-4)
+}
+
+test "rope 1d neox and 3d interleaved preserve norms" {
+    let q: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 0.5, -1.5, 2.5, 0.25]
+    let q0 = q.clone()
+    tensor.rope_1d_neox_inplace(mut q, 2, 1, 4, 5000000.0)?
+    // pos 0 is identity
+    for i in 0..4 { assert approx(q[i], q0[i], 1e-6) }
+    // pos 1 preserves squared norm
+    let n0: f32 = 0.0
+    let n1: f32 = 0.0
+    for i in 4..8 {
+        n0 += q0[i] * q0[i]
+        n1 += q[i] * q[i]
+    }
+    assert approx(n0, n1, 1e-5)
+
+    let pos: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 2.0, 3.0]
+    let axes: [u64; 3] = [2, 2, 2]
+    let (cs, sn) = tensor.rope_3d_freqs(pos, 2, axes, 1000.0)?
+    let r: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, -2.0, 3.0, -4.0, 5.0, -6.0]
+    let r0 = r.clone()
+    tensor.rope_3d_interleaved_inplace(mut r, cs, sn, 2, 1, 6)?
+    for i in 0..6 { assert approx(r[i], r0[i], 1e-6) }
+    let m0: f32 = 0.0
+    let m1: f32 = 0.0
+    for i in 6..12 {
+        m0 += r0[i] * r0[i]
+        m1 += r[i] * r[i]
+    }
+    assert approx(m0, m1, 1e-4)
+}
+
+test "causal conv3d kt_last, im2col, upsample, randn" {
+    // [out=1, in=1, kt=3, kh=1, kw=2] -> kt=2 is [7, 8]
+    let w5d: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 7.0, 8.0]
+    let w2d = tensor.extract_causal_conv3d_kt_last(w5d, 1, 1, 3, 1, 2)?
+    let expected: Vec<f32> = [7.0, 8.0]
+    assert w2d == expected
+
+    let img: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let cols = tensor.im2col_3x3_pad1(img, 1, 2, 2)?
+    assert cols.len() == 4 * 9
+    // center of top-left pixel (0,0) is at index 4
+    assert approx(cols[4], 1.0, 1e-6)
+    assert approx(cols[5], 2.0, 1e-6)
+    assert approx(cols[7], 3.0, 1e-6)
+    assert approx(cols[8], 4.0, 1e-6)
+    assert approx(cols[0], 0.0, 1e-6)
+
+    let up = tensor.nearest_upsample_2x_chw(img, 1, 2, 2)?
+    let expected_up: Vec<f32> = [1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 3.0, 3.0, 4.0, 4.0]
+    assert up == expected_up
+
+    let r1 = tensor.randn_seeded(8, 42)
+    let r2 = tensor.randn_seeded(8, 42)
+    assert r1 == r2
+}
+
+test "CpuRef linear F32, BF16, F8_E4M3 with bias and matmul_nt" {
+    provide { tensor.CpuRef } {
+        let x: [f32; 6] = [1.0, 2.0, 3.0, -1.0, 0.5, 2.0]
+        let w_vals: [f32; 6] = [1.0, -1.0, 2.0, 0.5, 2.0, -0.5]
+        let bias: [f32; 2] = [0.25, -0.5]
+
+        let wf = tensor.WeightSpec { key: "w_f32", dtype: .F32, out_features: 2, in_features: 3, scale: 1.0 }
+        let out_f = tensor.TensorBackend.linear(x, 2, 3, wf, tensor.f32_to_le_bytes(w_vals), .Some(bias))?
+        // row 0: [1-2+6+0.25, 0.5+4-1.5-0.5] = [5.25, 2.5]
+        assert approx(out_f[0], 5.25, 1e-5)
+        assert approx(out_f[1], 2.5, 1e-5)
+
+        let wb = tensor.WeightSpec { key: "w_bf16", dtype: .BF16, out_features: 2, in_features: 3, scale: 1.0 }
+        let out_b = tensor.TensorBackend.linear(x, 2, 3, wb, tensor.f32_to_bf16_le_bytes(w_vals), .Some(bias))?
+        assert approx(out_b[0], 5.25, 1e-2)
+        assert approx(out_b[1], 2.5, 1e-2)
+
+        // 0x38 = 1.0 in OCP f8_e4m3fn, 0x40 = 2.0
+        let fp8: [u8; 6] = [0x38, 0xb8, 0x40, 0x30, 0x40, 0xb0]
+        let w8 = tensor.WeightSpec { key: "w_fp8", dtype: .F8E4M3, out_features: 2, in_features: 3, scale: 0.5 }
+        let out_8 = tensor.TensorBackend.linear(x, 2, 3, w8, fp8, .None)?
+        // scaled weights = [0.5, -0.5, 1.0; 0.25, 1.0, -0.25] -> row 0 = [2.5, 1.5]
+        assert approx(out_8[0], 2.5, 1e-5)
+        assert approx(out_8[1], 1.5, 1e-5)
+
+        let mnt = tensor.TensorBackend.matmul_nt(x, 2, 3, w_vals, 2)?
+        assert approx(mnt[0], 5.0, 1e-5)
+        assert approx(mnt[1], 3.0, 1e-5)
+    }
+}
+
+test "CpuRef attention_gqa_128 causal, mask, and gate" {
+    provide { tensor.CpuRef } {
+        let seq: u64 = 3
+        let nh: u64 = 2
+        let nkvh: u64 = 1
+        let q = Vec.filled(seq * nh * 128, 0.1f32)
+        let k = Vec.filled(seq * nkvh * 128, 0.1f32)
+        let v = Vec.filled(seq * nkvh * 128, 0.0f32)
+        for d in 0..128u64 {
+            v[d] = 1.0
+            v[128 + d] = 2.0
+            v[256 + d] = 9.0
+        }
+        let mask: [u8; 3] = [1, 1, 0]
+        let gate = Vec.filled(seq * nh * 128, 0.0f32)
+        let out = tensor.TensorBackend.attention_gqa_128(q, k, v, seq, nh, nkvh, .Some(mask), true, .Some(gate))?
+        // pos 0 causal -> only sees v[0]=1.0, sigmoid(0)=0.5 -> 0.5
+        assert approx(out[0], 0.5, 1e-5)
+        // pos 1 causal equal scores -> avg(1, 2) * 0.5 = 0.75
+        assert approx(out[nh * 128], 0.75, 1e-5)
+        // pos 2 masked out -> 0.0
+        assert approx(out[2 * nh * 128], 0.0, 1e-6)
+    }
+}

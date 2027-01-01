@@ -1,0 +1,222 @@
+/// Pluggable dense tensor compute service and pure-Blood CPU reference layer.
+namespace tensor
+
+/// Compute backend service for matrix multiplications and GQA head_dim=128 attention.
+pub service TensorBackend {
+    /// Computes `X[m, k] @ W[out_features, in_features]^T + bias`, where `k == in_features`.
+    fn linear(x: [f32], m: u64, k: u64, w: WeightSpec, w_raw: [u8], bias: Option<[f32]>) -> Vec<f32> fails { TensorError };
+    /// Computes `A[m, k] @ B[n, k]^T` with both inputs in `f32`.
+    fn matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fails { TensorError };
+    /// Computes scaled dot-product attention with `head_dim = 128` and optional GQA, key-padding mask,
+    /// causal masking, and post-attention sigmoid gate (`out *= sigmoid(gate)`).
+    ///
+    /// Layouts:
+    /// - `q`: `[seq_len, n_heads * 128]`
+    /// - `k`, `v`: `[seq_len, n_kv_heads * 128]`
+    /// - `mask`: optional `[seq_len]` (`0` masks out key position `j` and zeros padded query rows)
+    /// - `gate`: optional `[seq_len, n_heads * 128]`
+    fn attention_gqa_128(
+        q: [f32],
+        k: [f32],
+        v: [f32],
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        mask: Option<[u8]>,
+        causal: bool,
+        gate: Option<[f32]>,
+    ) -> Vec<f32> fails { TensorError };
+    /// Releases any cached weight/scratch buffers held by the backend.
+    fn clear_cache() -> ();
+}
+
+/// Pure-Blood CPU reference implementation using `blas.Ref`.
+pub layer CpuRef: TensorBackend {
+    fn linear(x: [f32], m: u64, k: u64, w: WeightSpec, w_raw: [u8], bias: Option<[f32]>) -> Vec<f32> fails { TensorError } {
+        if x.len() != m * k || k != w.in_features {
+            fail TensorError { message: "linear shape mismatch: x=[$m, $k], w=[${w.out_features}, ${w.in_features}]" }
+        }
+        let n = w.out_features
+        let w_f32 = Vec.with_capacity(n * k)
+        let total = n * k
+        for i in 0..total {
+            w_f32.push(decode_weight_elem(w_raw, w.dtype, i, w.scale)?)
+        }
+        let out = cpu_matmul_nt(x, m, k, w_f32, n)?
+        if bias is .Some(b) {
+            if b.len() != n {
+                fail TensorError { message: "linear bias mismatch: expected $n, got ${b.len()}" }
+            }
+            for r in 0..m {
+                let row = r * n
+                for c in 0..n {
+                    out[row + c] += b[c]
+                }
+            }
+        }
+        out
+    }
+
+    fn matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fails { TensorError } {
+        cpu_matmul_nt(a, m, k, b, n)?
+    }
+
+    fn attention_gqa_128(
+        q: [f32],
+        k: [f32],
+        v: [f32],
+        seq_len: u64,
+        n_heads: u64,
+        n_kv_heads: u64,
+        mask: Option<[u8]>,
+        causal: bool,
+        gate: Option<[f32]>,
+    ) -> Vec<f32> fails { TensorError } {
+        cpu_attention_gqa_128(q, k, v, seq_len, n_heads, n_kv_heads, mask, causal, gate)?
+    }
+
+    fn clear_cache() -> () {
+        // CpuRef keeps no persistent cache.
+    }
+}
+
+priv fn cpu_matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fails { TensorError } {
+    if a.len() != m * k || b.len() != n * k {
+        fail TensorError { message: "matmul_nt shape mismatch: a=${a.len()} ([$m,$k]), b=${b.len()} ([$n,$k])" }
+    }
+    let out = Vec.filled(m * n, 0.0f32)
+    if m == 0 || n == 0 || k == 0 {
+        return out
+    }
+    provide { blas.Ref } {
+        blas.Blas.sgemm(.NoTrans, .Trans, m, n, k, 1.0, a, k, b, k, 0.0, mut out, n) catch {
+            e => fail TensorError { message: "blas sgemm failed" },
+        }
+    }
+    out
+}
+
+priv fn cpu_attention_gqa_128(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    mask: Option<[u8]>,
+    causal: bool,
+    gate: Option<[f32]>,
+) -> Vec<f32> fails { TensorError } {
+    let hd: u64 = 128
+    let q_dim = n_heads * hd
+    let kv_dim = n_kv_heads * hd
+    if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
+        fail TensorError { message: "attention_gqa_128 invalid heads: $n_heads / $n_kv_heads" }
+    }
+    if q.len() != seq_len * q_dim || k.len() != seq_len * kv_dim || v.len() != seq_len * kv_dim {
+        fail TensorError { message: "attention_gqa_128 QKV length mismatch" }
+    }
+    if mask is .Some(ms) {
+        if ms.len() != seq_len {
+            fail TensorError { message: "attention_gqa_128 mask length mismatch" }
+        }
+    }
+    if gate is .Some(gs) {
+        if gs.len() != seq_len * q_dim {
+            fail TensorError { message: "attention_gqa_128 gate length mismatch" }
+        }
+    }
+    let scale = 1.0 / (128.0f32).sqrt()
+    let out = Vec.filled(seq_len * q_dim, 0.0f32)
+    let scores = Vec.filled(seq_len, 0.0f32)
+    let group = n_heads / n_kv_heads
+
+    for qi in 0..seq_len {
+        let q_valid = match mask {
+            .Some(ms) => ms[qi] != 0,
+            .None => true,
+        }
+        if !q_valid { continue }
+        for h in 0..n_heads {
+            let kvh = h / group
+            let q_base = qi * q_dim + h * hd
+            let max_s: f32 = std.f32.NEG_INFINITY
+            let limit = if causal { qi + 1 } else { seq_len }
+            for ki in 0..limit {
+                let k_valid = match mask {
+                    .Some(ms) => ms[ki] != 0,
+                    .None => true,
+                }
+                if !k_valid {
+                    scores[ki] = std.f32.NEG_INFINITY
+                    continue
+                }
+                let k_base = ki * kv_dim + kvh * hd
+                let dot: f32 = 0.0
+                for d in 0..hd {
+                    dot += q[q_base + d] * k[k_base + d]
+                }
+                let sc = dot * scale
+                scores[ki] = sc
+                if sc > max_s { max_s = sc }
+            }
+            if max_s == std.f32.NEG_INFINITY { continue }
+            let sum_exp: f32 = 0.0
+            for ki in 0..limit {
+                let sc = scores[ki]
+                if sc == std.f32.NEG_INFINITY {
+                    scores[ki] = 0.0
+                } else {
+                    let e = (sc - max_s).exp()
+                    scores[ki] = e
+                    sum_exp += e
+                }
+            }
+            let inv_sum = 1.0 / sum_exp
+            for d in 0..hd {
+                let acc: f32 = 0.0
+                for ki in 0..limit {
+                    let w = scores[ki]
+                    if w != 0.0 {
+                        acc += w * v[ki * kv_dim + kvh * hd + d]
+                    }
+                }
+                let val = acc * inv_sum
+                let g: f32 = match gate {
+                    .Some(gs) => 1.0 / (1.0 + (-gs[q_base + d]).exp()),
+                    .None => 1.0,
+                }
+                out[q_base + d] = val * g
+            }
+        }
+    }
+    out
+}
+
+/// Convenience helper that runs `TensorBackend.linear` against a zero-copy `safetensors.MappedFile`.
+pub fn linear_mapped(
+    mf: safetensors.MappedFile,
+    name: str,
+    x: [f32],
+    m: u64,
+    k: u64,
+    bias_name: Option<str>,
+) -> Vec<f32> needs { TensorBackend } fails { TensorError } {
+    let spec = WeightSpec.from_mapped(mf, name)?
+    let raw = mf.raw(name) catch {
+        e => fail TensorError { message: "weight '$name' raw: ${e.message}" },
+    }
+    let bias_vec: Option<Vec<f32>> = match bias_name {
+        .Some(bn) => {
+            let bv = mf.dequant_f32s(bn) catch {
+                e => fail TensorError { message: "bias '$bn': ${e.message}" },
+            }
+            .Some(bv)
+        },
+        .None => .None,
+    }
+    match bias_vec {
+        .Some(bv) => TensorBackend.linear(x, m, k, spec, raw, .Some(bv))?,
+        .None => TensorBackend.linear(x, m, k, spec, raw, .None)?,
+    }
+}

@@ -1,0 +1,492 @@
+/// Pure-Blood tensor math primitives for Krea 2, Qwen3-VL, and Qwen-Image VAE.
+namespace tensor
+
+/// Errors returned by tensor operations and backend providers.
+pub struct TensorError {
+    pub message: str,
+}
+
+/// Owned metadata describing a 2D linear weight matrix `[out_features, in_features]`.
+///
+/// The raw bytes are passed separately as `[u8]` to backend calls so `safetensors.MappedFile.raw`
+/// stays zero-copy on both CPU and GPU paths.
+pub struct WeightSpec {
+    pub key: str,
+    pub dtype: safetensors.DType,
+    pub out_features: u64,
+    pub in_features: u64,
+    pub scale: f32,
+}
+
+/// Builds a `WeightSpec` from a `safetensors.MappedFile`, resolving `.weight_scale` /
+/// `.scale_weight` / `.scale` automatically for `F8_E4M3` weights.
+pub fn WeightSpec.from_mapped(mf: safetensors.MappedFile, name: str) -> WeightSpec fails { TensorError } {
+    let dtype = mf.dtype(name) catch {
+        e => fail TensorError { message: "weight '$name': ${e.message}" },
+    }
+    let shape = mf.shape(name) catch {
+        e => fail TensorError { message: "weight '$name' shape: ${e.message}" },
+    }
+    if shape.len() != 2 {
+        fail TensorError { message: "weight '$name' expected 2D shape, got ${shape.len()}D" }
+    }
+    let scale: f32 = if dtype == .F8E4M3 {
+        let maybe_scale = mf.scale_for(name) catch {
+            e => fail TensorError { message: "weight '$name' scale: ${e.message}" },
+        }
+        maybe_scale ?? 1.0
+    } else {
+        1.0
+    }
+    WeightSpec {
+        key: name.clone(),
+        dtype,
+        out_features: shape[0],
+        in_features: shape[1],
+        scale,
+    }
+}
+
+/// Decodes one element from raw `F32`, `BF16`, or `F8_E4M3` bytes (applying `scale` to `F8_E4M3`).
+pub fn decode_weight_elem(raw: [u8], dtype: safetensors.DType, index: u64, scale: f32) -> f32 fails { TensorError } {
+    match dtype {
+        .F32 => {
+            let off = index * 4
+            let b0 = raw[off].to_u32()
+            let b1 = raw[off + 1].to_u32() << 8
+            let b2 = raw[off + 2].to_u32() << 16
+            let b3 = raw[off + 3].to_u32() << 24
+            std.f32.from_bits(b0 | b1 | b2 | b3)
+        },
+        .BF16 => {
+            let off = index * 2
+            let bits = raw[off].to_u16() | (raw[off + 1].to_u16() << 8)
+            safetensors.bf16_to_f32(bits)
+        },
+        .F8E4M3 => safetensors.f8_e4m3_to_f32(raw[index]) * scale,
+        _ => fail TensorError { message: "unsupported weight dtype ${dtype.name()}" },
+    }
+}
+
+/// Converts a slice of `f32` values into little-endian IEEE `f32` bytes.
+pub fn f32_to_le_bytes(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for v in vals {
+        b.push_u32_le(v.to_bits())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Converts a slice of `f32` values into round-to-nearest-even `BF16` little-endian bytes.
+@overflow(wrap)
+pub fn f32_to_bf16_le_bytes(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 2)
+    for v in vals {
+        let bits = v.to_bits()
+        let exp = (bits >> 23) & 0xff
+        let out: u16 = if exp == 0xff && (bits & 0x7fffff) != 0 {
+            ((bits >> 16) | 0x0040).to_u16()
+        } else {
+            let rounding = 0x7fff + ((bits >> 16) & 1)
+            ((bits + rounding) >> 16).to_u16()
+        }
+        b.push_u16_le(out)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Row-wise RMSNorm with direct weight: `y = x * rsqrt(mean(x^2) + eps) * w`.
+/// `x` has shape `[rows, dim]`, `w` has length `dim`.
+pub fn rms_norm(x: [f32], w: [f32], eps: f32) -> Vec<f32> fails { TensorError } {
+    let dim = w.len()
+    if dim == 0 || x.len() % dim != 0 {
+        fail TensorError { message: "rms_norm shape mismatch: x=${x.len()}, w=${dim}" }
+    }
+    let rows = x.len() / dim
+    let out = Vec.filled(x.len(), 0.0f32)
+    let dim_f = dim.to_f32()
+    for r in 0..rows {
+        let base = r * dim
+        let sum_sq: f64 = 0.0
+        for j in 0..dim {
+            let v = x[base + j].to_f64()
+            sum_sq += v * v
+        }
+        let inv = (1.0 / (sum_sq / dim_f.to_f64() + eps.to_f64()).sqrt()).to_f32()
+        for j in 0..dim {
+            out[base + j] = x[base + j] * inv * w[j]
+        }
+    }
+    out
+}
+
+/// Row-wise RMSNorm with Krea 2 offset weight: `y = x * rsqrt(mean(x^2) + eps) * (w + 1.0)`.
+pub fn rms_norm_offset(x: [f32], w: [f32], eps: f32) -> Vec<f32> fails { TensorError } {
+    let dim = w.len()
+    if dim == 0 || x.len() % dim != 0 {
+        fail TensorError { message: "rms_norm_offset shape mismatch: x=${x.len()}, w=${dim}" }
+    }
+    let rows = x.len() / dim
+    let out = Vec.filled(x.len(), 0.0f32)
+    let dim_f = dim.to_f64()
+    for r in 0..rows {
+        let base = r * dim
+        let sum_sq: f64 = 0.0
+        for j in 0..dim {
+            let v = x[base + j].to_f64()
+            sum_sq += v * v
+        }
+        let inv = (1.0 / (sum_sq / dim_f + eps.to_f64()).sqrt()).to_f32()
+        for j in 0..dim {
+            out[base + j] = x[base + j] * inv * (w[j] + 1.0)
+        }
+    }
+    out
+}
+
+/// In-place per-head RMSNorm with direct weight (`x` has layout `[seq, n_heads, head_dim]`).
+pub fn rms_norm_heads_inplace(mut x: [f32], w: [f32], seq_len: u64, n_heads: u64, eps: f32) fails { TensorError } {
+    let head_dim = w.len()
+    if x.len() != seq_len * n_heads * head_dim {
+        fail TensorError { message: "rms_norm_heads_inplace shape mismatch" }
+    }
+    let dim_f = head_dim.to_f64()
+    let total_heads = seq_len * n_heads
+    for th in 0..total_heads {
+        let base = th * head_dim
+        let sum_sq: f64 = 0.0
+        for d in 0..head_dim {
+            let v = x[base + d].to_f64()
+            sum_sq += v * v
+        }
+        let inv = (1.0 / (sum_sq / dim_f + eps.to_f64()).sqrt()).to_f32()
+        for d in 0..head_dim {
+            x[base + d] = x[base + d] * inv * w[d]
+        }
+    }
+}
+
+/// In-place per-head RMSNorm with Krea 2 offset weight (`w + 1.0`).
+pub fn rms_norm_offset_heads_inplace(mut x: [f32], w: [f32], seq_len: u64, n_heads: u64, eps: f32) fails { TensorError } {
+    let head_dim = w.len()
+    if x.len() != seq_len * n_heads * head_dim {
+        fail TensorError { message: "rms_norm_offset_heads_inplace shape mismatch" }
+    }
+    let dim_f = head_dim.to_f64()
+    let total_heads = seq_len * n_heads
+    for th in 0..total_heads {
+        let base = th * head_dim
+        let sum_sq: f64 = 0.0
+        for d in 0..head_dim {
+            let v = x[base + d].to_f64()
+            sum_sq += v * v
+        }
+        let inv = (1.0 / (sum_sq / dim_f + eps.to_f64()).sqrt()).to_f32()
+        for d in 0..head_dim {
+            x[base + d] = x[base + d] * inv * (w[d] + 1.0)
+        }
+    }
+}
+
+/// Channel-wise RMSNorm for CHW tensors matching `QwenImageRMS_norm`:
+/// `F.normalize(x, dim=C, eps=1e-12) * sqrt(C) * gamma[c]`.
+pub fn channel_rms_norm_chw(x: [f32], gamma: [f32], c: u64, h: u64, w: u64) -> Vec<f32> fails { TensorError } {
+    let hw = h * w
+    if gamma.len() != c || x.len() != c * hw {
+        fail TensorError { message: "channel_rms_norm_chw shape mismatch" }
+    }
+    let out = Vec.filled(x.len(), 0.0f32)
+    let scale = c.to_f32().sqrt()
+    for p in 0..hw {
+        let sum_sq: f64 = 0.0
+        for ch in 0..c {
+            let v = x[ch * hw + p].to_f64()
+            sum_sq += v * v
+        }
+        let norm = sum_sq.sqrt()
+        let inv: f32 = if norm > 1e-12 { (scale.to_f64() / norm).to_f32() } else { 0.0 }
+        for ch in 0..c {
+            let idx = ch * hw + p
+            out[idx] = x[idx] * inv * gamma[ch]
+        }
+    }
+    out
+}
+
+/// In-place `GELU(approximate="tanh")`.
+pub fn gelu_tanh_inplace(mut x: [f32]) {
+    let c: f32 = 0.7978845608028654
+    for i in 0..x.len() {
+        let v = x[i]
+        let inner = c * (v + 0.044715 * v * v * v)
+        x[i] = 0.5 * v * (1.0 + inner.tanh())
+    }
+}
+
+/// In-place `SiLU(x) = x / (1 + exp(-x))`.
+pub fn silu_inplace(mut x: [f32]) {
+    for i in 0..x.len() {
+        let v = x[i]
+        x[i] = v / (1.0 + (-v).exp())
+    }
+}
+
+/// In-place `Sigmoid(x) = 1 / (1 + exp(-x))`.
+pub fn sigmoid_inplace(mut x: [f32]) {
+    for i in 0..x.len() {
+        x[i] = 1.0 / (1.0 + (-x[i]).exp())
+    }
+}
+
+/// Elementwise `SiLU(gate) * up`.
+pub fn swiglu(gate: [f32], up: [f32]) -> Vec<f32> fails { TensorError } {
+    if gate.len() != up.len() {
+        fail TensorError { message: "swiglu length mismatch: ${gate.len()} vs ${up.len()}" }
+    }
+    let out = Vec.with_capacity(gate.len())
+    for i in 0..gate.len() {
+        let g = gate[i]
+        out.push((g / (1.0 + (-g).exp())) * up[i])
+    }
+    out
+}
+
+/// In-place 1D split-half NeoX RoPE (`x` layout `[seq, n_heads, head_dim]`).
+/// Uses consecutive positions `0..seq_len` (or caller-provided positions).
+pub fn rope_1d_neox_inplace(mut x: [f32], seq_len: u64, n_heads: u64, head_dim: u64, theta: f64) fails { TensorError } {
+    if head_dim % 2 != 0 || x.len() != seq_len * n_heads * head_dim {
+        fail TensorError { message: "rope_1d_neox_inplace shape mismatch" }
+    }
+    let half = head_dim / 2
+    let inv_freq = Vec.with_capacity(half)
+    let dim_f = head_dim.to_f64()
+    for d in 0..half {
+        inv_freq.push(1.0 / theta.pow((2 * d).to_f64() / dim_f))
+    }
+    for s in 0..seq_len {
+        let pos = s.to_f64()
+        let cos_v = Vec.with_capacity(half)
+        let sin_v = Vec.with_capacity(half)
+        for d in 0..half {
+            let ang = pos * inv_freq[d]
+            cos_v.push(ang.cos().to_f32())
+            sin_v.push(ang.sin().to_f32())
+        }
+        for h in 0..n_heads {
+            let base = (s * n_heads + h) * head_dim
+            for d in 0..half {
+                let x0 = x[base + d]
+                let x1 = x[base + half + d]
+                let c = cos_v[d]
+                let sn = sin_v[d]
+                x[base + d] = x0 * c - x1 * sn
+                x[base + half + d] = x1 * c + x0 * sn
+            }
+        }
+    }
+}
+
+/// Precomputes 3D RoPE `(cos, sin)` tables matching `krea-2/mmdit.py` `PositionalEncoding`.
+///
+/// `pos` has flat layout `[seq_len, 3]` (for axes `[t, h, w]`), `axes` sums to `head_dim`.
+/// Returns `(cos_table, sin_table)` each with layout `[seq_len, head_dim / 2]`.
+pub fn rope_3d_freqs(pos: [f32], seq_len: u64, axes: [u64], theta: f64) -> (Vec<f32>, Vec<f32>) fails { TensorError } {
+    let n_axes = axes.len()
+    if pos.len() != seq_len * n_axes {
+        fail TensorError { message: "rope_3d_freqs pos length mismatch" }
+    }
+    let half_total: u64 = 0
+    for a in axes {
+        if a % 2 != 0 {
+            fail TensorError { message: "rope_3d_freqs axis dim must be even" }
+        }
+        half_total += a / 2
+    }
+    let cos_tbl = Vec.with_capacity(seq_len * half_total)
+    let sin_tbl = Vec.with_capacity(seq_len * half_total)
+    for s in 0..seq_len {
+        for ax in 0..n_axes {
+            let d_ax = axes[ax]
+            let p = pos[s * n_axes + ax].to_f64()
+            let half = d_ax / 2
+            let d_f = d_ax.to_f64()
+            for i in 0..half {
+                let omega = 1.0 / theta.pow((2 * i).to_f64() / d_f)
+                let ang = p * omega
+                cos_tbl.push(ang.cos().to_f32())
+                sin_tbl.push(ang.sin().to_f32())
+            }
+        }
+    }
+    (cos_tbl, sin_tbl)
+}
+
+/// Applies interleaved 3D RoPE (`[[cos, -sin], [sin, cos]]` on pairs `(x[2i], x[2i+1])`)
+/// matching `krea-2/mmdit.py` `ropeapply`. `x` has layout `[seq_len, n_heads, head_dim]`.
+pub fn rope_3d_interleaved_inplace(mut x: [f32], cos_tbl: [f32], sin_tbl: [f32], seq_len: u64, n_heads: u64, head_dim: u64) fails { TensorError } {
+    let half = head_dim / 2
+    if head_dim % 2 != 0 || x.len() != seq_len * n_heads * head_dim || cos_tbl.len() != seq_len * half || sin_tbl.len() != seq_len * half {
+        fail TensorError { message: "rope_3d_interleaved_inplace shape mismatch" }
+    }
+    for s in 0..seq_len {
+        let fbase = s * half
+        for h in 0..n_heads {
+            let base = (s * n_heads + h) * head_dim
+            for d in 0..half {
+                let x0 = x[base + 2 * d]
+                let x1 = x[base + 2 * d + 1]
+                let c = cos_tbl[fbase + d]
+                let sn = sin_tbl[fbase + d]
+                x[base + 2 * d] = c * x0 - sn * x1
+                x[base + 2 * d + 1] = sn * x0 + c * x1
+            }
+        }
+    }
+}
+
+/// Sinusoidal timestep embedding matching `krea-2/mmdit.py` `temb(t, dim, period=1e4, tfactor=1e3)`.
+/// Returns `[cos(args), sin(args)]` of length `dim`.
+pub fn temb(t: f32, dim: u64) -> Vec<f32> fails { TensorError } {
+    if dim % 2 != 0 {
+        fail TensorError { message: "temb dim must be even" }
+    }
+    let half = dim / 2
+    let half_f = half.to_f32()
+    let ln_period = (10000.0f32).ln()
+    let out = Vec.filled(dim, 0.0f32)
+    for i in 0..half {
+        let freq = (-ln_period * i.to_f32() / half_f).exp()
+        let arg = t * 1000.0 * freq
+        out[i] = arg.cos()
+        out[half + i] = arg.sin()
+    }
+    out
+}
+
+/// Extracts the last temporal slice `kt - 1` from a 5D causal Conv3d weight `[out_c, in_c, kt, kh, kw]`
+/// into a 2D matrix `[out_c, in_c * kh * kw]` for single-image (`T=1`) inference.
+pub fn extract_causal_conv3d_kt_last(w5d: [f32], out_c: u64, in_c: u64, kt: u64, kh: u64, kw: u64) -> Vec<f32> fails { TensorError } {
+    let expected = out_c * in_c * kt * kh * kw
+    if kt == 0 || w5d.len() != expected {
+        fail TensorError { message: "extract_causal_conv3d_kt_last shape mismatch" }
+    }
+    let khw = kh * kw
+    let t_last = kt - 1
+    let out = Vec.with_capacity(out_c * in_c * khw)
+    for oc in 0..out_c {
+        for ic in 0..in_c {
+            let src_base = (((oc * in_c + ic) * kt + t_last) * kh) * kw
+            for k in 0..khw {
+                out.push(w5d[src_base + k])
+            }
+        }
+    }
+    out
+}
+
+/// Converts a CHW tensor `[c, h, w]` into im2col rows `[h * w, c * 9]` for 3x3 stride-1 pad-1 conv.
+pub fn im2col_3x3_pad1(x: [f32], c: u64, h: u64, w: u64) -> Vec<f32> fails { TensorError } {
+    let hw = h * w
+    if x.len() != c * hw {
+        fail TensorError { message: "im2col_3x3_pad1 shape mismatch" }
+    }
+    let k_dim = c * 9
+    let cols = Vec.filled(hw * k_dim, 0.0f32)
+    for y in 0..h {
+        for xv in 0..w {
+            let row_base = (y * w + xv) * k_dim
+            for ch in 0..c {
+                let c_base = ch * hw
+                let col_c = row_base + ch * 9
+                for ky in 0..3u64 {
+                    let sy = y.to_i64() + ky.to_i64() - 1
+                    if sy < 0 || sy >= h.to_i64() { continue }
+                    let sy_off = c_base + sy.to_u64() * w
+                    for kx in 0..3u64 {
+                        let sx = xv.to_i64() + kx.to_i64() - 1
+                        if sx < 0 || sx >= w.to_i64() { continue }
+                        cols[col_c + ky * 3 + kx] = x[sy_off + sx.to_u64()]
+                    }
+                }
+            }
+        }
+    }
+    cols
+}
+
+/// Converts a row-major conv output `[h * w, out_c]` back to CHW `[out_c, h, w]`.
+pub fn col_out_to_chw(mat: [f32], out_c: u64, h: u64, w: u64) -> Vec<f32> fails { TensorError } {
+    let hw = h * w
+    if mat.len() != hw * out_c {
+        fail TensorError { message: "col_out_to_chw shape mismatch" }
+    }
+    let out = Vec.filled(out_c * hw, 0.0f32)
+    for p in 0..hw {
+        let src = p * out_c
+        for oc in 0..out_c {
+            out[oc * hw + p] = mat[src + oc]
+        }
+    }
+    out
+}
+
+/// Nearest-neighbor 2x spatial upsampling for CHW tensors `[c, h, w]` -> `[c, 2*h, 2*w]`.
+pub fn nearest_upsample_2x_chw(x: [f32], c: u64, h: u64, w: u64) -> Vec<f32> fails { TensorError } {
+    let hw = h * w
+    if x.len() != c * hw {
+        fail TensorError { message: "nearest_upsample_2x_chw shape mismatch" }
+    }
+    let h2 = h * 2
+    let w2 = w * 2
+    let out = Vec.filled(c * h2 * w2, 0.0f32)
+    for ch in 0..c {
+        let s_base = ch * hw
+        let d_base = ch * h2 * w2
+        for y in 0..h {
+            let s_row = s_base + y * w
+            let d_row0 = d_base + (2 * y) * w2
+            let d_row1 = d_row0 + w2
+            for xv in 0..w {
+                let v = x[s_row + xv]
+                let dx = 2 * xv
+                out[d_row0 + dx] = v
+                out[d_row0 + dx + 1] = v
+                out[d_row1 + dx] = v
+                out[d_row1 + dx + 1] = v
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic Box-Muller standard normal vector using SplitMix64.
+@overflow(wrap)
+pub fn randn_seeded(n: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(n)
+    let state = seed
+    let i: u64 = 0
+    while i < n {
+        state += 0x9e3779b97f4a7c15
+        let z1 = state
+        z1 = (z1 ^ (z1 >> 30)) * 0xbf58476d1ce4e5b9
+        z1 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111eb
+        z1 = z1 ^ (z1 >> 31)
+
+        state += 0x9e3779b97f4a7c15
+        let z2 = state
+        z2 = (z2 ^ (z2 >> 30)) * 0xbf58476d1ce4e5b9
+        z2 = (z2 ^ (z2 >> 27)) * 0x94d049bb133111eb
+        z2 = z2 ^ (z2 >> 31)
+
+        let u1 = ((z1 >> 11).to_f64() + 0.5) * (1.0 / 9007199254740992.0)
+        let u2 = (z2 >> 11).to_f64() * (1.0 / 9007199254740992.0)
+        let r = (-2.0 * u1.ln()).sqrt()
+        let theta = 2.0 * std.f64.PI * u2
+        out.push((r * theta.cos()).to_f32())
+        if i + 1 < n {
+            out.push((r * theta.sin()).to_f32())
+        }
+        i += 2
+    }
+    out
+}
