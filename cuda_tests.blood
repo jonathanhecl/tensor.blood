@@ -228,3 +228,102 @@ test "cuda parity all resident BufId PTX kernels vs CpuRef" {
         assert max_abs_diff(r.10, g.10) < 1e-4
     }
 }
+
+priv fn run_v03_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) needs { tensor.TensorBackend } fails { tensor.TensorError } {
+    // 1. Tiled FlashAttention: seq=73 (non-multiple of 32 & br), GQA 4:1, causal+mask & bidir+mask+gate
+    let seq73: u64 = 73
+    let nh: u64 = 8
+    let nkvh: u64 = 2
+    let q73 = tensor.randn_seeded(seq73 * nh * 128, 51)
+    let k73 = tensor.randn_seeded(seq73 * nkvh * 128, 52)
+    let v73 = tensor.randn_seeded(seq73 * nkvh * 128, 53)
+    let g73 = tensor.randn_seeded(seq73 * nh * 128, 54)
+    let m73 = Vec.filled(seq73, 1u8)
+    m73[0] = 0u8
+    m73[31] = 0u8
+    m73[32] = 0u8
+    m73[72] = 0u8
+    let bq73 = tensor.TensorBackend.upload_f32(q73)?
+    let bk73 = tensor.TensorBackend.upload_f32(k73)?
+    let bv73 = tensor.TensorBackend.upload_f32(v73)?
+    let bg73 = tensor.TensorBackend.upload_f32(g73)?
+    let bm73 = tensor.TensorBackend.upload_u8(m73)?
+    let bo73 = tensor.TensorBackend.alloc_f32(seq73 * nh * 128)?
+    tensor.TensorBackend.attention_gqa_128_buf(bq73, bk73, bv73, seq73, nh, nkvh, .Some(bm73), true, .None, bo73)?
+    let out_c73 = tensor.TensorBackend.download_f32(bo73, seq73 * nh * 128)?
+    tensor.TensorBackend.attention_gqa_128_buf(bq73, bk73, bv73, seq73, nh, nkvh, .Some(bm73), false, .Some(bg73), bo73)?
+    let out_b73 = tensor.TensorBackend.download_f32(bo73, seq73 * nh * 128)?
+
+    // 2. Tiled FlashAttention: group=1 (nh=3, nkvh=3), seq=37, unmasked causal
+    let seq37: u64 = 37
+    let q37 = tensor.randn_seeded(seq37 * 3 * 128, 61)
+    let k37 = tensor.randn_seeded(seq37 * 3 * 128, 62)
+    let v37 = tensor.randn_seeded(seq37 * 3 * 128, 63)
+    let bq37 = tensor.TensorBackend.upload_f32(q37)?
+    let bk37 = tensor.TensorBackend.upload_f32(k37)?
+    let bv37 = tensor.TensorBackend.upload_f32(v37)?
+    let bo37 = tensor.TensorBackend.alloc_f32(seq37 * 3 * 128)?
+    tensor.TensorBackend.attention_gqa_128_buf(bq37, bk37, bv37, seq37, 3, 3, .None, true, .None, bo37)?
+    let out_g1 = tensor.TensorBackend.download_f32(bo37, seq37 * 3 * 128)?
+
+    // 3. Tiled FlashAttention batched: batch=5, seq=12, nh=4, nkvh=2
+    let qb = tensor.randn_seeded(5 * 12 * 4 * 128, 71)
+    let kb = tensor.randn_seeded(5 * 12 * 2 * 128, 72)
+    let vb = tensor.randn_seeded(5 * 12 * 2 * 128, 73)
+    let bqb = tensor.TensorBackend.upload_f32(qb)?
+    let bkb = tensor.TensorBackend.upload_f32(kb)?
+    let bvb = tensor.TensorBackend.upload_f32(vb)?
+    let bob = tensor.TensorBackend.alloc_f32(5 * 12 * 4 * 128)?
+    tensor.TensorBackend.attention_gqa_128_batched_buf(bqb, bkb, bvb, 5, 12, 4, 2, .None, bob)?
+    let out_bat = tensor.TensorBackend.download_f32(bob, 5 * 12 * 4 * 128)?
+
+    // 4. write_f32_buf + copy_f32_slice_buf
+    let src_d = tensor.randn_seeded(64, 81)
+    let bsrc = tensor.TensorBackend.alloc_f32(64)?
+    tensor.TensorBackend.write_f32_buf(bsrc, src_d)?
+    let bdst = tensor.TensorBackend.alloc_f32(32)?
+    tensor.TensorBackend.copy_f32_slice_buf(bsrc, 10, bdst, 5, 20)?
+    let out_cp = tensor.TensorBackend.download_f32(bdst, 32)?
+
+    // 5. rms_norm_weighted_buf (caching weight)
+    let nw = tensor.randn_seeded(128, 91)
+    let out_rn = tensor.TensorBackend.alloc_f32(3 * 128)?
+    tensor.TensorBackend.rms_norm_weighted_buf(bqb, 3, 128, "test_norm_w", nw, 1e-5, true, out_rn)?
+    // Second call hits cached weight path on GPU (passes [] only when cached)
+    let nw2: [f32] = if tensor.TensorBackend.has_cached_bias("test_norm_w") { [] } else { nw }
+    tensor.TensorBackend.rms_norm_weighted_buf(bqb, 3, 128, "test_norm_w", nw2, 1e-5, true, out_rn)?
+    let out_rnw = tensor.TensorBackend.download_f32(out_rn, 3 * 128)?
+
+    // 6. softmax_rows_inplace_buf (cols=613 > block size 256)
+    let sm_in = tensor.randn_seeded(5 * 613, 99)
+    let bsm = tensor.TensorBackend.upload_f32(sm_in)?
+    tensor.TensorBackend.softmax_rows_inplace_buf(bsm, 5, 613, 0.25)?
+    let out_sm = tensor.TensorBackend.download_f32(bsm, 5 * 613)?
+
+    tensor.TensorBackend.clear_cache()
+    (out_c73, out_b73, out_g1, out_bat, out_cp, out_rnw, out_sm)
+}
+
+test "cuda parity v0.3 tiled flash_attn_128, softmax, copy_slice, and cached rms_norm" {
+    let cpu_store = tensor.CpuStore.new()
+    defer tensor.CpuStore.release(move cpu_store)
+    let r: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = provide { tensor.CpuRef(cpu_store) } {
+        run_v03_suite()?
+    }
+
+    provide { std.Unsafe, tensor.CudaFfi } {
+        let ctx = tensor.CudaContext.open()?
+        let cache = tensor.CudaContext.new_cache()
+        defer ctx.close(move cache)
+        let g: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = provide { tensor.CudaCublas(ctx, cache) } {
+            run_v03_suite()?
+        }
+        assert max_abs_diff(r.0, g.0) < 1e-4
+        assert max_abs_diff(r.1, g.1) < 1e-4
+        assert max_abs_diff(r.2, g.2) < 1e-4
+        assert max_abs_diff(r.3, g.3) < 1e-4
+        assert max_abs_diff(r.4, g.4) < 1e-6
+        assert max_abs_diff(r.5, g.5) < 1e-4
+        assert max_abs_diff(r.6, g.6) < 1e-5
+    }
+}

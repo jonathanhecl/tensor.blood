@@ -79,8 +79,8 @@ pub shareable extern service CudaFfi {
     ) -> i32;
 }
 
-/// Cap on cached raw GPU weight bytes (10.8 GB) to leave headroom for resident activations & LoRAs.
-pub const MAX_WEIGHT_CACHE_BYTES: u64 = 10_800_000_000
+/// Cap on cached raw GPU weight bytes (11.5 GB) with OOM auto-eviction fallback.
+pub const MAX_WEIGHT_CACHE_BYTES: u64 = 11_500_000_000
 
 const MOST_KERNEL_ARGS: u64 = 16
 const CUDA_R_32F: i32 = 0
@@ -262,7 +262,9 @@ DONE:
     ret;
 }
 
-// Grid: (seq_len, n_heads, batch), Block: (32, 1, 1).
+// Shared-memory tiled FlashAttention-2 style kernel for head_dim=128.
+// Grid: (ceil(seq_len / br), n_heads / gh, batch), Block: (256, 1, 1) (8 warps per CTA).
+// All warps in a CTA share the same kv_head (since group % gh == 0) and tile K/V in 32-row chunks.
 .visible .entry flash_attn_128(
     .param .u64 p_q,
     .param .u64 p_k,
@@ -275,23 +277,34 @@ DONE:
     .param .u32 p_nkvh,
     .param .u32 p_causal,
     .param .u32 p_has_mask,
-    .param .u32 p_has_gate
+    .param .u32 p_has_gate,
+    .param .u32 p_br,
+    .param .u32 p_gh
 )
 {
-    .reg .pred %p<10>;
-    .reg .u32 %lane, %qi, %hi, %bi, %seq, %nh, %nkvh, %causal, %has_mask, %has_gate;
-    .reg .u32 %group, %kvh, %q_dim, %kv_dim, %q_bbase, %kv_bbase, %limit, %ki, %mv, %q_elem, %k_elem;
+    .shared .align 16 .f32 smem_k[4096];
+    .shared .align 16 .f32 smem_v[4096];
+    .shared .align 4 .u32 smem_m[32];
+
+    .reg .pred %p<14>;
+    .reg .u32 %tix, %warp, %lane, %qi, %hi, %bi, %seq, %nh, %nkvh, %causal, %has_mask, %has_gate;
+    .reg .u32 %br, %gh, %group, %kvh, %q_dim, %kv_dim, %q_bbase, %kv_bbase;
+    .reg .u32 %cta_x, %cta_y, %q_row_in, %h_in, %q_elem, %cta_max_q, %block_limit;
+    .reg .u32 %k_tile, %li, %row_j, %col_d, %ki, %k_elem, %tile_len, %j, %mv;
+    .reg .u32 %sk_base, %sv_base, %sm_base, %sa32, %sva32, %sma32, %q_valid;
     .reg .u64 %pq, %pk, %pv, %pmask, %pgate, %pout, %off, %addr;
     .reg .f32 %q0, %q1, %q2, %q3;
     .reg .f32 %k0, %k1, %k2, %k3;
     .reg .f32 %v0, %v1, %v2, %v3;
     .reg .f32 %o0, %o1, %o2, %o3;
     .reg .f32 %g0, %g1, %g2, %g3;
-    .reg .f32 %dot, %sh, %score, %m_val, %new_m, %alpha, %pval, %l_val, %inv_l, %tmp;
+    .reg .f32 %dot, %sh, %score, %m_val, %new_m, %alpha, %pval, %l_val, %inv_l, %tmp, %lv;
 
-    mov.u32 %lane, %tid.x;
-    mov.u32 %qi, %ctaid.x;
-    mov.u32 %hi, %ctaid.y;
+    mov.u32 %tix, %tid.x;
+    shr.u32 %warp, %tix, 5;
+    and.b32 %lane, %tix, 31;
+    mov.u32 %cta_x, %ctaid.x;
+    mov.u32 %cta_y, %ctaid.y;
     mov.u32 %bi, %ctaid.z;
 
     ld.param.u64 %pq, [p_q];
@@ -306,6 +319,8 @@ DONE:
     ld.param.u32 %causal, [p_causal];
     ld.param.u32 %has_mask, [p_has_mask];
     ld.param.u32 %has_gate, [p_has_gate];
+    ld.param.u32 %br, [p_br];
+    ld.param.u32 %gh, [p_gh];
 
     shl.b32 %q_dim, %nh, 7;
     shl.b32 %kv_dim, %nkvh, 7;
@@ -314,28 +329,32 @@ DONE:
     mul.lo.u32 %kv_bbase, %bi, %seq;
     mul.lo.u32 %kv_bbase, %kv_bbase, %kv_dim;
     div.u32 %group, %nh, %nkvh;
+
+    div.u32 %q_row_in, %warp, %gh;
+    rem.u32 %h_in, %warp, %gh;
+    mad.lo.u32 %qi, %cta_x, %br, %q_row_in;
+    mad.lo.u32 %hi, %cta_y, %gh, %h_in;
     div.u32 %kvh, %hi, %group;
 
-    mad.lo.u32 %q_elem, %qi, %q_dim, %q_bbase;
-    mad.lo.u32 %q_elem, %hi, 128, %q_elem;
-    mad.lo.u32 %q_elem, %lane, 4, %q_elem;
-    mul.wide.u32 %off, %q_elem, 4;
+    mov.u32 %sk_base, smem_k;
+    mov.u32 %sv_base, smem_v;
+    mov.u32 %sm_base, smem_m;
 
-    setp.eq.u32 %p0, %has_mask, 0;
-    @%p0 bra CHECK_Q_DONE;
-    cvt.u64.u32 %addr, %qi;
-    add.u64 %addr, %pmask, %addr;
-    ld.global.u8 %mv, [%addr];
-    setp.eq.u32 %p1, %mv, 0;
-    @%p1 bra ZERO_OUT;
-CHECK_Q_DONE:
+    // Causal early-stop across all warps in the CTA.
+    mad.lo.u32 %cta_max_q, %cta_x, %br, %br;
+    sub.u32 %cta_max_q, %cta_max_q, 1;
+    sub.u32 %tile_len, %seq, 1;
+    min.u32 %cta_max_q, %cta_max_q, %tile_len;
+    add.u32 %cta_max_q, %cta_max_q, 1;
+    setp.ne.u32 %p0, %causal, 0;
+    selp.u32 %block_limit, %cta_max_q, %seq, %p0;
 
-    add.u64 %addr, %pq, %off;
-    ld.global.f32 %q0, [%addr + 0];
-    ld.global.f32 %q1, [%addr + 4];
-    ld.global.f32 %q2, [%addr + 8];
-    ld.global.f32 %q3, [%addr + 12];
-
+    // Determine whether this warp holds a valid query row.
+    mov.u32 %q_valid, 0;
+    mov.f32 %q0, 0.0;
+    mov.f32 %q1, 0.0;
+    mov.f32 %q2, 0.0;
+    mov.f32 %q3, 0.0;
     mov.f32 %o0, 0.0;
     mov.f32 %o1, 0.0;
     mov.f32 %o2, 0.0;
@@ -343,33 +362,112 @@ CHECK_Q_DONE:
     mov.f32 %l_val, 0.0;
     mov.b32 %m_val, 0xff800000;
 
-    setp.ne.u32 %p2, %causal, 0;
-    add.u32 %limit, %qi, 1;
-    selp.u32 %limit, %limit, %seq, %p2;
+    mad.lo.u32 %q_elem, %qi, %q_dim, %q_bbase;
+    mad.lo.u32 %q_elem, %hi, 128, %q_elem;
+    mad.lo.u32 %q_elem, %lane, 4, %q_elem;
+    mul.wide.u32 %off, %q_elem, 4;
 
-    mov.u32 %ki, 0;
-LOOP_K:
-    setp.ge.u32 %p3, %ki, %limit;
-    @%p3 bra LOOP_END;
+    setp.ge.u32 %p1, %qi, %seq;
+    @%p1 bra Q_INIT_DONE;
+    setp.eq.u32 %p2, %has_mask, 0;
+    @%p2 bra Q_LOAD;
+    cvt.u64.u32 %addr, %qi;
+    add.u64 %addr, %pmask, %addr;
+    ld.global.u8 %mv, [%addr];
+    setp.eq.u32 %p3, %mv, 0;
+    @%p3 bra Q_INIT_DONE;
+Q_LOAD:
+    mov.u32 %q_valid, 1;
+    add.u64 %addr, %pq, %off;
+    ld.global.v4.f32 {%q0, %q1, %q2, %q3}, [%addr];
+Q_INIT_DONE:
 
-    setp.eq.u32 %p4, %has_mask, 0;
-    @%p4 bra K_VALID;
+    mov.u32 %k_tile, 0;
+TILE_LOOP:
+    setp.ge.u32 %p4, %k_tile, %block_limit;
+    @%p4 bra TILE_END;
+
+    // Cooperative coalesced load of K/V tile [32, 128] into shared memory (all 256 threads).
+    mov.u32 %li, %tix;
+LOAD_KV_LOOP:
+    setp.ge.u32 %p5, %li, 4096;
+    @%p5 bra LOAD_KV_DONE;
+    shr.u32 %row_j, %li, 7;
+    and.b32 %col_d, %li, 127;
+    add.u32 %ki, %k_tile, %row_j;
+    mad.lo.u32 %sa32, %li, 4, %sk_base;
+    mad.lo.u32 %sva32, %li, 4, %sv_base;
+    setp.ge.u32 %p6, %ki, %block_limit;
+    @%p6 bra LOAD_ZERO;
+    mad.lo.u32 %k_elem, %ki, %kv_dim, %kv_bbase;
+    mad.lo.u32 %k_elem, %kvh, 128, %k_elem;
+    add.u32 %k_elem, %k_elem, %col_d;
+    mul.wide.u32 %addr, %k_elem, 4;
+    add.u64 %addr, %pk, %addr;
+    ld.global.f32 %lv, [%addr];
+    st.shared.f32 [%sa32], %lv;
+    mul.wide.u32 %addr, %k_elem, 4;
+    add.u64 %addr, %pv, %addr;
+    ld.global.f32 %lv, [%addr];
+    st.shared.f32 [%sva32], %lv;
+    bra LOAD_NEXT;
+LOAD_ZERO:
+    st.shared.f32 [%sa32], 0.0;
+    st.shared.f32 [%sva32], 0.0;
+LOAD_NEXT:
+    add.u32 %li, %li, 256;
+    bra LOAD_KV_LOOP;
+LOAD_KV_DONE:
+
+    // Threads 0..31 load mask tile [32].
+    setp.lt.u32 %p7, %tix, 32;
+    @!%p7 bra LOAD_M_DONE;
+    add.u32 %ki, %k_tile, %tix;
+    mad.lo.u32 %sma32, %tix, 4, %sm_base;
+    setp.ge.u32 %p6, %ki, %block_limit;
+    @%p6 bra M_ZERO;
+    setp.eq.u32 %p2, %has_mask, 0;
+    @%p2 bra M_ONE;
     cvt.u64.u32 %addr, %ki;
     add.u64 %addr, %pmask, %addr;
     ld.global.u8 %mv, [%addr];
-    setp.eq.u32 %p5, %mv, 0;
-    @%p5 bra K_NEXT;
-K_VALID:
+    st.shared.u32 [%sma32], %mv;
+    bra LOAD_M_DONE;
+M_ONE:
+    st.shared.u32 [%sma32], 1;
+    bra LOAD_M_DONE;
+M_ZERO:
+    st.shared.u32 [%sma32], 0;
+LOAD_M_DONE:
 
-    mad.lo.u32 %k_elem, %ki, %kv_dim, %kv_bbase;
-    mad.lo.u32 %k_elem, %kvh, 128, %k_elem;
+    bar.sync 0;
+
+    setp.eq.u32 %p8, %q_valid, 0;
+    @%p8 bra SKIP_COMPUTE;
+
+    sub.u32 %tile_len, %block_limit, %k_tile;
+    min.u32 %tile_len, %tile_len, 32;
+    mov.u32 %j, 0;
+INNER_K:
+    setp.ge.u32 %p9, %j, %tile_len;
+    @%p9 bra SKIP_COMPUTE;
+
+    mad.lo.u32 %sma32, %j, 4, %sm_base;
+    ld.shared.u32 %mv, [%sma32];
+    setp.eq.u32 %p10, %mv, 0;
+    @%p10 bra INNER_NEXT;
+
+    setp.eq.u32 %p11, %causal, 0;
+    @%p11 bra DO_DOT;
+    add.u32 %ki, %k_tile, %j;
+    setp.gt.u32 %p12, %ki, %qi;
+    @%p12 bra SKIP_COMPUTE;
+
+DO_DOT:
+    shl.b32 %k_elem, %j, 7;
     mad.lo.u32 %k_elem, %lane, 4, %k_elem;
-    mul.wide.u32 %addr, %k_elem, 4;
-    add.u64 %addr, %pk, %addr;
-    ld.global.f32 %k0, [%addr + 0];
-    ld.global.f32 %k1, [%addr + 4];
-    ld.global.f32 %k2, [%addr + 8];
-    ld.global.f32 %k3, [%addr + 12];
+    mad.lo.u32 %sa32, %k_elem, 4, %sk_base;
+    ld.shared.v4.f32 {%k0, %k1, %k2, %k3}, [%sa32];
 
     mul.f32 %dot, %q0, %k0;
     fma.rn.f32 %dot, %q1, %k1, %dot;
@@ -388,10 +486,9 @@ K_VALID:
     add.f32 %dot, %dot, %sh;
 
     mul.f32 %score, %dot, 0f3E02943C;
-
     max.f32 %new_m, %m_val, %score;
-    setp.lt.f32 %p6, %m_val, 0fF0000000;
-    @%p6 bra FIRST_M;
+    setp.lt.f32 %p13, %m_val, 0fF0000000;
+    @%p13 bra FIRST_M;
     sub.f32 %tmp, %m_val, %new_m;
     ex2.approx.f32 %alpha, %tmp;
     bra ALPHA_DONE;
@@ -402,12 +499,8 @@ ALPHA_DONE:
     ex2.approx.f32 %pval, %tmp;
     fma.rn.f32 %l_val, %l_val, %alpha, %pval;
 
-    mul.wide.u32 %addr, %k_elem, 4;
-    add.u64 %addr, %pv, %addr;
-    ld.global.f32 %v0, [%addr + 0];
-    ld.global.f32 %v1, [%addr + 4];
-    ld.global.f32 %v2, [%addr + 8];
-    ld.global.f32 %v3, [%addr + 12];
+    mad.lo.u32 %sva32, %k_elem, 4, %sv_base;
+    ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%sva32];
 
     mul.f32 %o0, %o0, %alpha;
     fma.rn.f32 %o0, %pval, %v0, %o0;
@@ -420,11 +513,21 @@ ALPHA_DONE:
 
     mov.f32 %m_val, %new_m;
 
-K_NEXT:
-    add.u32 %ki, %ki, 1;
-    bra LOOP_K;
+INNER_NEXT:
+    add.u32 %j, %j, 1;
+    bra INNER_K;
 
-LOOP_END:
+SKIP_COMPUTE:
+    bar.sync 0;
+    add.u32 %k_tile, %k_tile, 32;
+    bra TILE_LOOP;
+
+TILE_END:
+    setp.ge.u32 %p1, %qi, %seq;
+    @%p1 bra DONE;
+    setp.eq.u32 %p8, %q_valid, 0;
+    @%p8 bra ZERO_OUT;
+
     setp.gt.f32 %p7, %l_val, 0.0;
     selp.f32 %inv_l, 1.0, 0.0, %p7;
     @%p7 rcp.rn.f32 %inv_l, %l_val;
@@ -436,10 +539,7 @@ LOOP_END:
     setp.eq.u32 %p8, %has_gate, 0;
     @%p8 bra STORE_OUT;
     add.u64 %addr, %pgate, %off;
-    ld.global.f32 %g0, [%addr + 0];
-    ld.global.f32 %g1, [%addr + 4];
-    ld.global.f32 %g2, [%addr + 8];
-    ld.global.f32 %g3, [%addr + 12];
+    ld.global.v4.f32 {%g0, %g1, %g2, %g3}, [%addr];
 
     mul.f32 %tmp, %g0, 0fBFB8AA3B;
     ex2.approx.f32 %tmp, %tmp;
@@ -467,18 +567,14 @@ LOOP_END:
 
 STORE_OUT:
     add.u64 %addr, %pout, %off;
-    st.global.f32 [%addr + 0], %o0;
-    st.global.f32 [%addr + 4], %o1;
-    st.global.f32 [%addr + 8], %o2;
-    st.global.f32 [%addr + 12], %o3;
+    st.global.v4.f32 [%addr], {%o0, %o1, %o2, %o3};
     ret;
 
 ZERO_OUT:
     add.u64 %addr, %pout, %off;
-    st.global.f32 [%addr + 0], 0.0;
-    st.global.f32 [%addr + 4], 0.0;
-    st.global.f32 [%addr + 8], 0.0;
-    st.global.f32 [%addr + 12], 0.0;
+    mov.f32 %o0, 0.0;
+    st.global.v4.f32 [%addr], {%o0, %o0, %o0, %o0};
+DONE:
     ret;
 }
 """
@@ -1263,6 +1359,166 @@ DONE:
 DONE:
     ret;
 }
+
+.visible .entry copy_slice_f32(
+    .param .u64 p_src,
+    .param .u64 p_dst,
+    .param .u32 p_src_off,
+    .param .u32 p_dst_off,
+    .param .u32 p_n
+)
+{
+    .reg .pred %p<1>;
+    .reg .u32 %idx, %n, %t, %soff, %doff;
+    .reg .u64 %ps, %pd, %addr;
+    .reg .f32 %v;
+
+    mov.u32 %idx, %ctaid.x;
+    mov.u32 %t, %ntid.x;
+    mov.u32 %n, %tid.x;
+    mad.lo.u32 %idx, %idx, %t, %n;
+    ld.param.u32 %n, [p_n];
+    setp.ge.u32 %p0, %idx, %n;
+    @%p0 bra DONE;
+
+    ld.param.u64 %ps, [p_src];
+    ld.param.u64 %pd, [p_dst];
+    ld.param.u32 %soff, [p_src_off];
+    ld.param.u32 %doff, [p_dst_off];
+
+    add.u32 %soff, %soff, %idx;
+    add.u32 %doff, %doff, %idx;
+    mul.wide.u32 %addr, %soff, 4;
+    add.u64 %addr, %ps, %addr;
+    ld.global.f32 %v, [%addr];
+    mul.wide.u32 %addr, %doff, 4;
+    add.u64 %addr, %pd, %addr;
+    st.global.f32 [%addr], %v;
+DONE:
+    ret;
+}
+
+// Grid: (rows, 1, 1), Block: (256, 1, 1). In-place scaled row softmax.
+.visible .entry softmax_rows_f32(
+    .param .u64 p_x,
+    .param .u32 p_cols,
+    .param .f32 p_scale
+)
+{
+    .shared .align 4 .f32 smem[256];
+    .reg .pred %p<6>;
+    .reg .u32 %tix, %row, %cols, %j, %stride, %sbase, %sa32, %oa32;
+    .reg .u64 %px, %row_off, %addr;
+    .reg .f32 %scale, %v, %mval, %other, %sum, %inv;
+
+    mov.u32 %tix, %tid.x;
+    mov.u32 %row, %ctaid.x;
+    ld.param.u64 %px, [p_x];
+    ld.param.u32 %cols, [p_cols];
+    ld.param.f32 %scale, [p_scale];
+    mul.f32 %scale, %scale, 0f3FB8AA3B;
+
+    mul.wide.u32 %row_off, %row, %cols;
+    shl.b64 %row_off, %row_off, 2;
+    mov.u32 %sbase, smem;
+    mad.lo.u32 %sa32, %tix, 4, %sbase;
+
+    mov.b32 %mval, 0xff800000;
+    mov.u32 %j, %tix;
+MAX_LOOP:
+    setp.ge.u32 %p0, %j, %cols;
+    @%p0 bra MAX_DONE;
+    mul.wide.u32 %addr, %j, 4;
+    add.u64 %addr, %addr, %row_off;
+    add.u64 %addr, %addr, %px;
+    ld.global.f32 %v, [%addr];
+    mul.f32 %v, %v, %scale;
+    max.f32 %mval, %mval, %v;
+    add.u32 %j, %j, 256;
+    bra MAX_LOOP;
+MAX_DONE:
+
+    st.shared.f32 [%sa32], %mval;
+    bar.sync 0;
+
+    mov.u32 %stride, 128;
+MRED_LOOP:
+    setp.eq.u32 %p1, %stride, 0;
+    @%p1 bra MRED_DONE;
+    setp.lt.u32 %p2, %tix, %stride;
+    @!%p2 bra MRED_SKIP;
+    add.u32 %j, %tix, %stride;
+    mad.lo.u32 %oa32, %j, 4, %sbase;
+    ld.shared.f32 %other, [%oa32];
+    ld.shared.f32 %mval, [%sa32];
+    max.f32 %mval, %mval, %other;
+    st.shared.f32 [%sa32], %mval;
+MRED_SKIP:
+    bar.sync 0;
+    shr.u32 %stride, %stride, 1;
+    bra MRED_LOOP;
+MRED_DONE:
+
+    ld.shared.f32 %mval, [smem];
+    mov.f32 %sum, 0.0;
+    mov.u32 %j, %tix;
+EXP_LOOP:
+    setp.ge.u32 %p0, %j, %cols;
+    @%p0 bra EXP_DONE;
+    mul.wide.u32 %addr, %j, 4;
+    add.u64 %addr, %addr, %row_off;
+    add.u64 %addr, %addr, %px;
+    ld.global.f32 %v, [%addr];
+    mul.f32 %v, %v, %scale;
+    sub.f32 %v, %v, %mval;
+    ex2.approx.f32 %v, %v;
+    st.global.f32 [%addr], %v;
+    add.f32 %sum, %sum, %v;
+    add.u32 %j, %j, 256;
+    bra EXP_LOOP;
+EXP_DONE:
+
+    st.shared.f32 [%sa32], %sum;
+    bar.sync 0;
+
+    mov.u32 %stride, 128;
+SRED_LOOP:
+    setp.eq.u32 %p3, %stride, 0;
+    @%p3 bra SRED_DONE;
+    setp.lt.u32 %p4, %tix, %stride;
+    @!%p4 bra SRED_SKIP;
+    add.u32 %j, %tix, %stride;
+    mad.lo.u32 %oa32, %j, 4, %sbase;
+    ld.shared.f32 %other, [%oa32];
+    ld.shared.f32 %sum, [%sa32];
+    add.f32 %sum, %sum, %other;
+    st.shared.f32 [%sa32], %sum;
+SRED_SKIP:
+    bar.sync 0;
+    shr.u32 %stride, %stride, 1;
+    bra SRED_LOOP;
+SRED_DONE:
+
+    ld.shared.f32 %sum, [smem];
+    setp.gt.f32 %p5, %sum, 0.0;
+    selp.f32 %inv, 1.0, 0.0, %p5;
+    @%p5 rcp.rn.f32 %inv, %sum;
+
+    mov.u32 %j, %tix;
+NORM_LOOP:
+    setp.ge.u32 %p0, %j, %cols;
+    @%p0 bra DONE;
+    mul.wide.u32 %addr, %j, 4;
+    add.u64 %addr, %addr, %row_off;
+    add.u64 %addr, %addr, %px;
+    ld.global.f32 %v, [%addr];
+    mul.f32 %v, %v, %inv;
+    st.global.f32 [%addr], %v;
+    add.u32 %j, %j, 256;
+    bra NORM_LOOP;
+DONE:
+    ret;
+}
 """
 
 @derive(Copy)
@@ -1358,6 +1614,8 @@ pub struct CudaContext {
     priv k_col_out: u64,
     priv k_chw_to_hwc: u64,
     priv k_upsample_2x: u64,
+    priv k_copy_slice: u64,
+    priv k_softmax_rows: u64,
 }
 
 priv fn check_cu(what: str, code: i32) fails { TensorError } {
@@ -1462,7 +1720,56 @@ pub fn CudaContext.open() -> CudaContext needs { CudaFfi } fails { TensorError }
         k_col_out: load_kernel(gf, module, "col_out_to_chw_tile_bias_f32")?,
         k_chw_to_hwc: load_kernel(gf, module, "chw_to_hwc_f32")?,
         k_upsample_2x: load_kernel(gf, module, "nearest_upsample_2x_chw_f32")?,
+        k_copy_slice: load_kernel(gf, module, "copy_slice_f32")?,
+        k_softmax_rows: load_kernel(gf, module, "softmax_rows_f32")?,
     }
+}
+
+priv fn attn_grid_dims(seq_len: u64, n_heads: u64, n_kv_heads: u64) -> (u32, u32, u32, u32) {
+    let group = n_heads / n_kv_heads
+    let gh: u64 = if (group % 4) == 0 {
+        4
+    } else if (group % 2) == 0 {
+        2
+    } else {
+        1
+    }
+    let br: u64 = 8 / gh
+    let gx = ((seq_len + br - 1) / br).to_u32()
+    let gy = (n_heads / gh).to_u32()
+    (gx, gy, br.to_u32(), gh.to_u32())
+}
+
+priv fn CudaContext.evict_weights_until(ctx: CudaContext, mut c: GpuCache, need: u64) -> bool needs { CudaFfi } {
+    let freed: u64 = 0
+    while freed < need {
+        let victim = ""
+        for k in c.weights.keys_view() {
+            victim = k.clone()
+            break
+        }
+        if victim.is_empty() {
+            return freed > 0
+        }
+        if c.weights.remove(victim) is .Some(cw) {
+            if cw.ptr != 0 {
+                let _ = CudaFfi.number(ctx.mem_free, cw.ptr)
+                freed += cw.bytes
+                if c.cached_bytes >= cw.bytes { c.cached_bytes -= cw.bytes } else { c.cached_bytes = 0 }
+            }
+        }
+    }
+    true
+}
+
+priv fn CudaContext.alloc_with_evict(ctx: CudaContext, mut c: GpuCache, bytes: u64) -> u64 needs { CudaFfi } fails { TensorError } {
+    let next_ptr: u64 = 0
+    if CudaFfi.get_u64_for(ctx.mem_alloc, mut next_ptr, bytes) == 0 {
+        return next_ptr
+    }
+    let _ = ctx.evict_weights_until(mut c, bytes + 134_217_728)
+    check_cu("cuMemAlloc_v2($bytes)", CudaFfi.get_u64_for(ctx.mem_alloc, mut next_ptr, bytes))?
+    next_ptr
 }
 
 priv fn CudaContext.ensure_buf(ctx: CudaContext, ptr: u64, cap: u64, need: u64) -> (u64, u64) needs { CudaFfi } fails { TensorError } {
@@ -1860,12 +2167,13 @@ pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Opt
                 has_gate = 1
                 gate_ptr = c.scratch_gate
             }
-            let kargs: [u64; 12] = [
+            let (gx, gy, br, gh) = attn_grid_dims(seq_len, n_heads, n_kv_heads)
+            let kargs: [u64; 14] = [
                 c.scratch_a, c.scratch_b, c.scratch_w, mask_ptr, gate_ptr, c.scratch_c,
                 seq_len.to_u32().to_u64(), n_heads.to_u32().to_u64(), n_kv_heads.to_u32().to_u64(),
-                if causal { 1u64 } else { 0u64 }, has_mask, has_gate,
+                if causal { 1u64 } else { 0u64 }, has_mask, has_gate, br.to_u64(), gh.to_u64(),
             ]
-            ctx.launch_kernel(ctx.k_flash_attn, seq_len.to_u32(), n_heads.to_u32(), 1, 32, kargs)?
+            ctx.launch_kernel(ctx.k_flash_attn, gx, gy, 1, 256, kargs)?
             check_cu("cuCtxSynchronize", CudaFfi.nothing(ctx.sync))?
             check_cu("dtoh(attn_out)", CudaFfi.dtoh_f32(ctx.dtoh, mut out, c.scratch_c, q_bytes))?
             .None
@@ -1889,26 +2197,28 @@ pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Opt
         let bytes = data.len() * 4
         let alloc_bytes = if bytes == 0 { 4 } else { bytes }
         check_cu("cuCtxSetCurrent", CudaFfi.number(ctx.set_context, ctx.context))?
-        let ptr: u64 = 0
-        check_cu("cuMemAlloc_v2(upload_f32)", CudaFfi.get_u64_for(ctx.mem_alloc, mut ptr, alloc_bytes))?
-        if bytes > 0 {
-            let up_err: Option<TensorError> = try {
-                check_cu("htod(upload_f32)", CudaFfi.htod_f32(ctx.htod, ptr, data, bytes))?
-                .None
-            } catch {
-                e => .Some(e),
-            }
-            if up_err is .Some(e) {
-                let _ = CudaFfi.number(ctx.mem_free, ptr)
-                fail e
-            }
-        }
         let c = take_gpu_cache(cache)
-        let id = c.next_buf_id
-        c.next_buf_id += 1
-        c.bufs.insert(id, CachedWeight { ptr, bytes: alloc_bytes })
+        let res: Result<BufId, TensorError> = try {
+            let ptr = ctx.alloc_with_evict(mut c, alloc_bytes)?
+            if bytes > 0 {
+                let up_err: Option<TensorError> = try {
+                    check_cu("htod(upload_f32)", CudaFfi.htod_f32(ctx.htod, ptr, data, bytes))?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if up_err is .Some(e) {
+                    let _ = CudaFfi.number(ctx.mem_free, ptr)
+                    fail e
+                }
+            }
+            let id = c.next_buf_id
+            c.next_buf_id += 1
+            c.bufs.insert(id, CachedWeight { ptr, bytes: alloc_bytes })
+            BufId { id }
+        }
         put_gpu_cache(cache, move c)
-        BufId { id }
+        res?
     }
 
     fn upload_u8(data: [u8]) -> BufId fails { TensorError } {
@@ -1940,14 +2250,16 @@ pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Opt
     fn alloc_f32(len: u64) -> BufId fails { TensorError } {
         let alloc_bytes = if len == 0 { 4 } else { len * 4 }
         check_cu("cuCtxSetCurrent", CudaFfi.number(ctx.set_context, ctx.context))?
-        let ptr: u64 = 0
-        check_cu("cuMemAlloc_v2(alloc_f32)", CudaFfi.get_u64_for(ctx.mem_alloc, mut ptr, alloc_bytes))?
         let c = take_gpu_cache(cache)
-        let id = c.next_buf_id
-        c.next_buf_id += 1
-        c.bufs.insert(id, CachedWeight { ptr, bytes: alloc_bytes })
+        let res: Result<BufId, TensorError> = try {
+            let ptr = ctx.alloc_with_evict(mut c, alloc_bytes)?
+            let id = c.next_buf_id
+            c.next_buf_id += 1
+            c.bufs.insert(id, CachedWeight { ptr, bytes: alloc_bytes })
+            BufId { id }
+        }
         put_gpu_cache(cache, move c)
-        BufId { id }
+        res?
     }
 
     fn download_f32(id: BufId, len: u64) -> Vec<f32> fails { TensorError } {
@@ -1993,17 +2305,30 @@ pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Opt
     ) fails { TensorError } {
         let n = w.out_features
         if m == 0 || n == 0 || k == 0 { return }
-        if k != w.in_features || w_raw.len() != n * k * w.dtype.size() {
-            fail TensorError { message: "cuda linear_buf shape/byte mismatch for '${w.key}'" }
+        if k != w.in_features {
+            fail TensorError { message: "cuda linear_buf shape mismatch for '${w.key}'" }
         }
         let c = take_gpu_cache(cache)
         let res: Option<TensorError> = try {
             let x_ptr = get_buf_ptr(c, x)?
             let out_ptr = get_buf_ptr(c, out)?
+            if !c.weights.contains(w.key) && w_raw.len() != n * k * w.dtype.size() {
+                fail TensorError { message: "cuda linear_buf raw byte mismatch for '${w.key}'" }
+            }
             let w_ptr = ctx.ensure_weight_ptr(mut c, w.key, w_raw, false)?
             ctx.run_linear_ptrs(mut c, x_ptr, m, k, w_ptr, w.dtype, n, w.scale, out_ptr, 0.0)?
+            let has_bias_ptr = false
+            let b_ptr: u64 = 0
             if bias_vals is .Some(bv) {
-                let b_ptr = ctx.ensure_bias_ptr(mut c, bias_key, bv)?
+                b_ptr = ctx.ensure_bias_ptr(mut c, bias_key, bv)?
+                has_bias_ptr = true
+            } else if bias_key is .Some(bk) {
+                if c.biases.lookup(bk) is .Some(cb) {
+                    b_ptr = cb.ptr
+                    has_bias_ptr = true
+                }
+            }
+            if has_bias_ptr {
                 let total = (m * n).to_u32()
                 let bargs: [u64; 4] = [out_ptr, b_ptr, m.to_u32().to_u64(), n.to_u32().to_u64()]
                 ctx.launch_kernel(ctx.k_add_bias, (total + 255) / 256, 1, 1, 256, bargs)?
@@ -2132,12 +2457,13 @@ pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Opt
                 gp = get_buf_ptr(c, gid)?
                 has_gate = 1
             }
-            let kargs: [u64; 12] = [
+            let (gx, gy, br, gh) = attn_grid_dims(seq_len, n_heads, n_kv_heads)
+            let kargs: [u64; 14] = [
                 qp, kp, vp, mp, gp, op,
                 seq_len.to_u32().to_u64(), n_heads.to_u32().to_u64(), n_kv_heads.to_u32().to_u64(),
-                if causal { 1u64 } else { 0u64 }, has_mask, has_gate,
+                if causal { 1u64 } else { 0u64 }, has_mask, has_gate, br.to_u64(), gh.to_u64(),
             ]
-            ctx.launch_kernel(ctx.k_flash_attn, seq_len.to_u32(), n_heads.to_u32(), 1, 32, kargs)?
+            ctx.launch_kernel(ctx.k_flash_attn, gx, gy, 1, 256, kargs)?
             .None
         } catch {
             e => .Some(e),
@@ -2170,12 +2496,13 @@ pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Opt
                 gp = get_buf_ptr(c, gid)?
                 has_gate = 1
             }
-            let kargs: [u64; 12] = [
+            let (gx, gy, br, gh) = attn_grid_dims(seq_len, n_heads, n_kv_heads)
+            let kargs: [u64; 14] = [
                 qp, kp, vp, 0u64, gp, op,
                 seq_len.to_u32().to_u64(), n_heads.to_u32().to_u64(), n_kv_heads.to_u32().to_u64(),
-                0u64, 0u64, has_gate,
+                0u64, 0u64, has_gate, br.to_u64(), gh.to_u64(),
             ]
-            ctx.launch_kernel(ctx.k_flash_attn, seq_len.to_u32(), n_heads.to_u32(), batch.to_u32(), 32, kargs)?
+            ctx.launch_kernel(ctx.k_flash_attn, gx, gy, batch.to_u32(), 256, kargs)?
             .None
         } catch {
             e => .Some(e),
@@ -2416,6 +2743,103 @@ pub layer CudaCublas(ctx: CudaContext, cache: std.sync.Shared<std.sync.Mutex<Opt
                 c_dim.to_u32().to_u64(), h.to_u32().to_u64(), w.to_u32().to_u64(),
             ]
             ctx.launch_kernel(ctx.k_upsample_2x, (total + 255) / 256, 1, 1, 256, kargs)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_gpu_cache(cache, move c)
+        if res is .Some(e) { fail e }
+    }
+
+    fn has_cached_weight(key: str) -> bool {
+        let c = take_gpu_cache(cache)
+        let found = c.weights.contains(key)
+        put_gpu_cache(cache, move c)
+        found
+    }
+
+    fn has_cached_bias(key: str) -> bool {
+        let c = take_gpu_cache(cache)
+        let found = c.biases.contains(key)
+        put_gpu_cache(cache, move c)
+        found
+    }
+
+    fn write_f32_buf(dst: BufId, data: [f32]) fails { TensorError } {
+        if data.is_empty() { return }
+        check_cu("cuCtxSetCurrent", CudaFfi.number(ctx.set_context, ctx.context))?
+        let c = take_gpu_cache(cache)
+        let res: Option<TensorError> = try {
+            let dp = get_buf_ptr(c, dst)?
+            check_cu("htod(write_f32_buf)", CudaFfi.htod_f32(ctx.htod, dp, data, data.len() * 4))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_gpu_cache(cache, move c)
+        if res is .Some(e) { fail e }
+    }
+
+    fn write_u8_buf(dst: BufId, data: [u8]) fails { TensorError } {
+        if data.is_empty() { return }
+        check_cu("cuCtxSetCurrent", CudaFfi.number(ctx.set_context, ctx.context))?
+        let c = take_gpu_cache(cache)
+        let res: Option<TensorError> = try {
+            let dp = get_buf_ptr(c, dst)?
+            check_cu("htod(write_u8_buf)", CudaFfi.htod_u8(ctx.htod, dp, data, data.len()))?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_gpu_cache(cache, move c)
+        if res is .Some(e) { fail e }
+    }
+
+    fn copy_f32_slice_buf(src: BufId, src_off: u64, dst: BufId, dst_off: u64, len: u64) fails { TensorError } {
+        let n = len.to_u32()
+        if n == 0 { return }
+        let c = take_gpu_cache(cache)
+        let res: Option<TensorError> = try {
+            let kargs: [u64; 5] = [
+                get_buf_ptr(c, src)?, get_buf_ptr(c, dst)?,
+                src_off.to_u32().to_u64(), dst_off.to_u32().to_u64(), n.to_u64(),
+            ]
+            ctx.launch_kernel(ctx.k_copy_slice, (n + 255) / 256, 1, 1, 256, kargs)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_gpu_cache(cache, move c)
+        if res is .Some(e) { fail e }
+    }
+
+    fn rms_norm_weighted_buf(x: BufId, rows: u64, dim: u64, w_key: str, w_vals: [f32], eps: f32, offset_one: bool, out: BufId) fails { TensorError } {
+        if rows == 0 || dim == 0 { return }
+        let c = take_gpu_cache(cache)
+        let res: Option<TensorError> = try {
+            let wp: u64 = match c.biases.lookup(w_key) {
+                .Some(cb) => cb.ptr,
+                .None => ctx.ensure_bias_ptr(mut c, .Some(w_key.clone()), w_vals)?,
+            }
+            let kargs: [u64; 6] = [
+                get_buf_ptr(c, x)?, wp, get_buf_ptr(c, out)?,
+                dim.to_u32().to_u64(), eps.to_bits().to_u64(), if offset_one { 1u64 } else { 0u64 },
+            ]
+            ctx.launch_kernel(ctx.k_rms_norm, rows.to_u32(), 1, 1, 256, kargs)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_gpu_cache(cache, move c)
+        if res is .Some(e) { fail e }
+    }
+
+    fn softmax_rows_inplace_buf(x: BufId, rows: u64, cols: u64, scale: f32) fails { TensorError } {
+        if rows == 0 || cols == 0 { return }
+        let c = take_gpu_cache(cache)
+        let res: Option<TensorError> = try {
+            let kargs: [u64; 3] = [get_buf_ptr(c, x)?, cols.to_u32().to_u64(), scale.to_bits().to_u64()]
+            ctx.launch_kernel(ctx.k_softmax_rows, rows.to_u32(), 1, 1, 256, kargs)?
             .None
         } catch {
             e => .Some(e),

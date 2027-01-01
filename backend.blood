@@ -134,6 +134,23 @@ pub service TensorBackend {
     fn chw_to_hwc_buf(x: BufId, c: u64, hw: u64, out_hwc: BufId) fails { TensorError };
     /// Nearest-neighbor 2x spatial upsampling `[c, h, w]` -> `[c, 2*h, 2*w]`.
     fn nearest_upsample_2x_chw_buf(x: BufId, c: u64, h: u64, w: u64, out: BufId) fails { TensorError };
+
+    // --- Cache-aware zero-alloc helpers (v0.3) ---
+
+    /// Returns true if a raw weight with `key` is already cached in backend memory.
+    fn has_cached_weight(key: str) -> bool;
+    /// Returns true if a 1D bias/norm vector with `key` is already cached in backend memory.
+    fn has_cached_bias(key: str) -> bool;
+    /// Overwrites an existing resident `f32` buffer without allocating/freeing.
+    fn write_f32_buf(dst: BufId, data: [f32]) fails { TensorError };
+    /// Overwrites an existing resident `u8` buffer without allocating/freeing.
+    fn write_u8_buf(dst: BufId, data: [u8]) fails { TensorError };
+    /// Copies `len` floats inside backend memory: `dst[dst_off..dst_off+len] = src[src_off..src_off+len]`.
+    fn copy_f32_slice_buf(src: BufId, src_off: u64, dst: BufId, dst_off: u64, len: u64) fails { TensorError };
+    /// Row-wise RMSNorm caching the 1D weight vector under `w_key` (zero per-call alloc/free).
+    fn rms_norm_weighted_buf(x: BufId, rows: u64, dim: u64, w_key: str, w_vals: [f32], eps: f32, offset_one: bool, out: BufId) fails { TensorError };
+    /// In-place scaled row-wise softmax: `x[r, :] = softmax(scale * x[r, :])`.
+    fn softmax_rows_inplace_buf(x: BufId, rows: u64, cols: u64, scale: f32) fails { TensorError };
 }
 
 /// Host-memory buffer store backing `CpuRef`.
@@ -716,6 +733,114 @@ pub layer CpuRef(store: std.sync.Shared<std.sync.Mutex<Option<CpuBufStore>>>): T
         put_cpu_store(store, move s)
         if res is .Some(e) { fail e }
     }
+
+    fn has_cached_weight(_key: str) -> bool { false }
+    fn has_cached_bias(_key: str) -> bool { false }
+
+    fn write_f32_buf(dst: BufId, data: [f32]) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let dv = cpu_get_f32(s, dst)?
+            if data.len() > dv.len() {
+                fail TensorError { message: "CpuRef write_f32_buf overflow" }
+            }
+            for i in 0..data.len() { dv[i] = data[i] }
+            s.f32s.insert(dst.id, dv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn write_u8_buf(dst: BufId, data: [u8]) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let dv = cpu_get_u8(s, dst)?
+            if data.len() > dv.len() {
+                fail TensorError { message: "CpuRef write_u8_buf overflow" }
+            }
+            for i in 0..data.len() { dv[i] = data[i] }
+            s.u8s.insert(dst.id, dv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn copy_f32_slice_buf(src: BufId, src_off: u64, dst: BufId, dst_off: u64, len: u64) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let sv = cpu_get_f32(s, src)?
+            let dv = cpu_get_f32(s, dst)?
+            if src_off + len > sv.len() || dst_off + len > dv.len() {
+                fail TensorError { message: "CpuRef copy_f32_slice_buf out of bounds" }
+            }
+            for i in 0..len { dv[dst_off + i] = sv[src_off + i] }
+            s.f32s.insert(dst.id, dv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn rms_norm_weighted_buf(x: BufId, rows: u64, dim: u64, _w_key: str, w_vals: [f32], eps: f32, offset_one: bool, out: BufId) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            let ov = if offset_one {
+                rms_norm_offset(xv[0..rows * dim], w_vals, eps)?
+            } else {
+                rms_norm(xv[0..rows * dim], w_vals, eps)?
+            }
+            s.f32s.insert(out.id, ov)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
+
+    fn softmax_rows_inplace_buf(x: BufId, rows: u64, cols: u64, scale: f32) fails { TensorError } {
+        let s = take_cpu_store(store)
+        let res: Option<TensorError> = try {
+            let xv = cpu_get_f32(s, x)?
+            if rows * cols > xv.len() {
+                fail TensorError { message: "CpuRef softmax_rows_inplace_buf out of bounds" }
+            }
+            for r in 0..rows {
+                let base = r * cols
+                let max_s: f32 = std.f32.NEG_INFINITY
+                for j in 0..cols {
+                    let v = xv[base + j] * scale
+                    xv[base + j] = v
+                    if v > max_s { max_s = v }
+                }
+                let sum_e: f32 = 0.0
+                for j in 0..cols {
+                    let e = (xv[base + j] - max_s).exp()
+                    xv[base + j] = e
+                    sum_e += e
+                }
+                let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+                for j in 0..cols {
+                    xv[base + j] *= inv
+                }
+            }
+            s.f32s.insert(x.id, xv)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        put_cpu_store(store, move s)
+        if res is .Some(e) { fail e }
+    }
 }
 
 priv fn cpu_matmul_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64) -> Vec<f32> fails { TensorError } {
@@ -875,10 +1000,14 @@ pub fn linear_mapped_buf(
     }
     match bias_name {
         .Some(bn) => {
-            let bv = mf.dequant_f32s(bn) catch {
-                e => fail TensorError { message: "bias '$bn': ${e.message}" },
+            if TensorBackend.has_cached_bias(bn) {
+                TensorBackend.linear_buf(x, m, k, spec, raw, .Some(bn.clone()), .None, out)?
+            } else {
+                let bv = mf.dequant_f32s(bn) catch {
+                    e => fail TensorError { message: "bias '$bn': ${e.message}" },
+                }
+                TensorBackend.linear_buf(x, m, k, spec, raw, .Some(bn.clone()), .Some(bv), out)?
             }
-            TensorBackend.linear_buf(x, m, k, spec, raw, .Some(bn.clone()), .Some(bv), out)?
         },
         .None => {
             TensorBackend.linear_buf(x, m, k, spec, raw, .None, .None, out)?
