@@ -639,21 +639,21 @@ kernel void nearest_upsample_2x_chw_f32(
     out[idx] = x[(ulong(ch) * ulong(p.h) + ulong(sy)) * ulong(p.w) + ulong(sx)];
 }
 
-// Kernel 21: pack_q_group_bf16
-struct PPackQ { uint seq; uint nh; uint h0; uint cur_g; };
-kernel void pack_q_group_bf16(
+// Kernel 21: pack_sdpa_q_bf16
+// Repacks Q[seq, nh, 128] (F32) -> Q_sdpa[nh, seq, 128] (BF16, viewed as [nkvh, group, seq, 128]).
+struct PSdpaQ { uint seq; uint nh; };
+kernel void pack_sdpa_q_bf16(
     device const float *q [[buffer(0)]],
     device ushort *dst [[buffer(1)]],
-    constant PPackQ &p [[buffer(2)]],
+    constant PSdpaQ &p [[buffer(2)]],
     uint idx [[thread_position_in_grid]])
 {
-    uint total_v4 = p.cur_g * p.seq * 32u;
+    uint total_v4 = p.nh * p.seq * 32u;
     if (idx >= total_v4) return;
     uint d4 = idx & 31u;
-    uint row = idx >> 5;
-    uint s = row % p.seq;
-    uint g_i = row / p.seq;
-    uint h = p.h0 + g_i;
+    uint tmp = idx >> 5;
+    uint s = tmp % p.seq;
+    uint h = tmp / p.seq;
     ulong src_off = (ulong(s) * ulong(p.nh) + ulong(h)) * 128ul + ulong(d4) * 4ul;
     float4 v = *(device const float4 *)(q + src_off);
     ushort4 o = ushort4(
@@ -661,122 +661,108 @@ kernel void pack_q_group_bf16(
         f32_to_bf16_bits(v.y),
         f32_to_bf16_bits(v.z),
         f32_to_bf16_bits(v.w));
-    *(device ushort4 *)(dst + ulong(row) * 128ul + ulong(d4) * 4ul) = o;
+    *(device ushort4 *)(dst + (ulong(h) * ulong(p.seq) + ulong(s)) * 128ul + ulong(d4) * 4ul) = o;
 }
 
-// Kernel 22: pack_kv_head_bf16
-struct PPackKV { uint seq; uint nkvh; uint kvh; };
-kernel void pack_kv_head_bf16(
+// Kernel 22: pack_sdpa_kv_bf16
+// Repacks KV[seq, nkvh, 128] (F32) -> KV_sdpa[nkvh, seq, 128] (BF16, viewed as [nkvh, 1, seq, 128]).
+struct PSdpaKV { uint seq; uint nkvh; };
+kernel void pack_sdpa_kv_bf16(
     device const float *kv [[buffer(0)]],
     device ushort *dst [[buffer(1)]],
-    constant PPackKV &p [[buffer(2)]],
+    constant PSdpaKV &p [[buffer(2)]],
     uint idx [[thread_position_in_grid]])
 {
-    uint total_v4 = p.seq * 32u;
+    uint total_v4 = p.nkvh * p.seq * 32u;
     if (idx >= total_v4) return;
     uint d4 = idx & 31u;
-    uint s = idx >> 5;
-    ulong src_off = (ulong(s) * ulong(p.nkvh) + ulong(p.kvh)) * 128ul + ulong(d4) * 4ul;
+    uint tmp = idx >> 5;
+    uint s = tmp % p.seq;
+    uint kvh = tmp / p.seq;
+    ulong src_off = (ulong(s) * ulong(p.nkvh) + ulong(kvh)) * 128ul + ulong(d4) * 4ul;
     float4 v = *(device const float4 *)(kv + src_off);
     ushort4 o = ushort4(
         f32_to_bf16_bits(v.x),
         f32_to_bf16_bits(v.y),
         f32_to_bf16_bits(v.z),
         f32_to_bf16_bits(v.w));
-    *(device ushort4 *)(dst + ulong(s) * 128ul + ulong(d4) * 4ul) = o;
+    *(device ushort4 *)(dst + (ulong(kvh) * ulong(p.seq) + ulong(s)) * 128ul + ulong(d4) * 4ul) = o;
 }
 
-// Kernel 23: masked_softmax_to_bf16
-struct PMaskSm { uint rows; uint seq; uint has_mask; uint scale_bits; };
-kernel void masked_softmax_to_bf16(
-    device const float *scores [[buffer(0)]],
-    device const uchar *mask [[buffer(1)]],
-    device ushort *probs [[buffer(2)]],
-    constant PMaskSm &p [[buffer(3)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    threadgroup float smem[8];
-    if (row >= p.rows) return;
-    ulong base = ulong(row) * ulong(p.seq);
-    uint qi = row % p.seq;
-    if (p.has_mask != 0u && mask[qi] == 0) {
-        for (uint j = tid; j < p.seq; j += 256u) {
-            probs[base + j] = 0u;
-        }
-        return;
-    }
-    float scale = as_type<float>(p.scale_bits);
-    float m = -INFINITY;
-    for (uint j = tid; j < p.seq; j += 256u) {
-        if (p.has_mask == 0u || mask[j] != 0) {
-            m = max(m, scores[base + j] * scale);
-        }
-    }
-    m = simd_max(m);
-    if (lane == 0) smem[sg] = m;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        float x = (lane < 8) ? smem[lane] : -INFINITY;
-        x = simd_max(x);
-        if (lane == 0) smem[0] = x;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float gmax = smem[0];
-    if (gmax == -INFINITY) {
-        for (uint j = tid; j < p.seq; j += 256u) {
-            probs[base + j] = 0u;
-        }
-        return;
-    }
-    float s = 0.0f;
-    for (uint j = tid; j < p.seq; j += 256u) {
-        if (p.has_mask == 0u || mask[j] != 0) {
-            s += exp(scores[base + j] * scale - gmax);
-        }
-    }
-    s = simd_sum(s);
-    if (lane == 0) smem[sg] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        float x = (lane < 8) ? smem[lane] : 0.0f;
-        x = simd_sum(x);
-        if (lane == 0) smem[0] = (x > 0.0f) ? (1.0f / x) : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_sum = smem[0];
-    for (uint j = tid; j < p.seq; j += 256u) {
-        if (p.has_mask == 0u || mask[j] != 0) {
-            probs[base + j] = f32_to_bf16_bits(exp(scores[base + j] * scale - gmax) * inv_sum);
-        } else {
-            probs[base + j] = 0u;
-        }
-    }
-}
-
-// Kernel 24: unpack_o_group_gate_f32
-struct PUnpackO { uint seq; uint nh; uint h0; uint cur_g; uint has_gate; };
-kernel void unpack_o_group_gate_f32(
-    device const float *src [[buffer(0)]],
-    device const float *gate [[buffer(1)]],
-    device float *out [[buffer(2)]],
-    constant PUnpackO &p [[buffer(3)]],
+// Kernel 23: build_sdpa_mask_bf16
+// Builds additive SDPA mask [seq] in BF16 (0.0 for valid keys, finite -1e9 for masked keys).
+struct PSdpaM { uint seq; uint has_mask; };
+kernel void build_sdpa_mask_bf16(
+    device const uchar *mask [[buffer(0)]],
+    device ushort *dst [[buffer(1)]],
+    constant PSdpaM &p [[buffer(2)]],
     uint idx [[thread_position_in_grid]])
 {
-    uint total_v4 = p.cur_g * p.seq * 32u;
+    if (idx >= p.seq) return;
+    bool valid = (p.has_mask == 0u) || (mask[idx] != 0);
+    dst[idx] = valid ? 0u : f32_to_bf16_bits(-1.0e9f);
+}
+
+// Kernel 24: unpack_sdpa_gate_f32
+// Repacks SDPA output [nh, seq, 128] (F32) -> [seq, nh, 128] (F32), zeroing masked rows and applying sigmoid(gate).
+struct PSdpaOut { uint seq; uint nh; uint has_mask; uint has_gate; };
+kernel void unpack_sdpa_gate_f32(
+    device const float *src [[buffer(0)]],
+    device const uchar *mask [[buffer(1)]],
+    device const float *gate [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant PSdpaOut &p [[buffer(4)]],
+    uint idx [[thread_position_in_grid]])
+{
+    uint total_v4 = p.nh * p.seq * 32u;
     if (idx >= total_v4) return;
     uint d4 = idx & 31u;
-    uint row = idx >> 5;
-    uint s = row % p.seq;
-    uint g_i = row / p.seq;
-    uint h = p.h0 + g_i;
-    float4 ov = *(device const float4 *)(src + ulong(row) * 128ul + ulong(d4) * 4ul);
+    uint tmp = idx >> 5;
+    uint s = tmp % p.seq;
+    uint h = tmp / p.seq;
     ulong dst_off = (ulong(s) * ulong(p.nh) + ulong(h)) * 128ul + ulong(d4) * 4ul;
+    if (p.has_mask != 0u && mask[s] == 0) {
+        *(device float4 *)(out + dst_off) = float4(0.0f);
+        return;
+    }
+    ulong src_off = (ulong(h) * ulong(p.seq) + ulong(s)) * 128ul + ulong(d4) * 4ul;
+    float4 ov = *(device const float4 *)(src + src_off);
     if (p.has_gate != 0u) {
         float4 gv = *(device const float4 *)(gate + dst_off);
         ov *= 1.0f / (1.0f + exp(-gv));
     }
     *(device float4 *)(out + dst_off) = ov;
+}
+
+// Kernel 25: f8_e4m3_to_bf16_transpose
+// Tiled dequantization + transpose from row-major FP8 [N, K] -> row-major BF16 [K, N].
+struct PF8Trans { uint n; uint k; uint scale_bits; };
+kernel void f8_e4m3_to_bf16_transpose(
+    device const uchar *src [[buffer(0)]],
+    device ushort *dst [[buffer(1)]],
+    constant PF8Trans &p [[buffer(2)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup ushort tile[32][33];
+    float scale = as_type<float>(p.scale_bits);
+    for (uint i = tid; i < 1024u; i += 256u) {
+        uint lr = i >> 5;
+        uint lc = i & 31u;
+        uint gn = tgpig.y * 32u + lr;
+        uint gk = tgpig.x * 32u + lc;
+        tile[lr][lc] = (gn < p.n && gk < p.k)
+            ? f8_e4m3_to_bf16_bits(src[ulong(gn) * ulong(p.k) + ulong(gk)], scale)
+            : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 1024u; i += 256u) {
+        uint lk = i >> 5;
+        uint ln = i & 31u;
+        uint gk = tgpig.x * 32u + lk;
+        uint gn = tgpig.y * 32u + ln;
+        if (gk < p.k && gn < p.n) {
+            dst[ulong(gk) * ulong(p.n) + ulong(gn)] = tile[ln][lk];
+        }
+    }
 }

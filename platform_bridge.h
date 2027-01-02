@@ -30,6 +30,9 @@ int32_t  tb_metal_sgemm_nt(uint64_t ctx, uint64_t a, uint64_t b, uint64_t c,
                            uint32_t m, uint32_t n, uint32_t k, float alpha, float beta);
 int32_t  tb_metal_bf16_gemm(uint64_t ctx, uint64_t a, uint64_t b, uint64_t c,
                               uint32_t m, uint32_t n, uint32_t k, uint32_t trans_r);
+int32_t  tb_metal_sdpa_gqa_bf16(uint64_t ctx, uint64_t q, uint64_t k, uint64_t v,
+                                  uint64_t m, uint64_t o,
+                                  uint32_t nkvh, uint32_t group, uint32_t seq, uint32_t hd);
 int32_t  tb_metal_dispatch(uint64_t ctx, uint32_t kernel_id,
                            uint32_t gx, uint32_t gy, uint32_t gz,
                            uint32_t tx, uint32_t ty, uint32_t tz,

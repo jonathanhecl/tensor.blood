@@ -6,7 +6,7 @@
 #include <string.h>
 #include "platform_bridge.h"
 
-#define TB_NUM_KERNELS 25
+#define TB_NUM_KERNELS 26
 
 static const char tb_msl[] = {
 #embed "metal_kernels.metal"
@@ -35,10 +35,11 @@ static const char *const tb_kernel_names[TB_NUM_KERNELS] = {
     "col_out_to_chw_tile_bias_f32",
     "chw_to_hwc_f32",
     "nearest_upsample_2x_chw_f32",
-    "pack_q_group_bf16",
-    "pack_kv_head_bf16",
-    "masked_softmax_to_bf16",
-    "unpack_o_group_gate_f32",
+    "pack_sdpa_q_bf16",
+    "pack_sdpa_kv_bf16",
+    "build_sdpa_mask_bf16",
+    "unpack_sdpa_gate_f32",
+    "f8_e4m3_to_bf16_transpose",
 };
 
 static _Thread_local char tb_err[2048];
@@ -76,6 +77,20 @@ uint64_t tb_dlsym(uint64_t lib, const char *name) {
 @implementation TBMpsGemmPlan
 @end
 
+@interface TBMpsSdpaPlan : NSObject {
+@public
+    MPSGraph *graph;
+    MPSGraphTensor *tQ;
+    MPSGraphTensor *tK;
+    MPSGraphTensor *tV;
+    MPSGraphTensor *tM;
+    MPSGraphTensor *tO;
+}
+@end
+
+@implementation TBMpsSdpaPlan
+@end
+
 @interface TBMetalCtx : NSObject {
 @public
     id<MTLDevice> dev;
@@ -86,6 +101,7 @@ uint64_t tb_dlsym(uint64_t lib, const char *name) {
     id<MTLComputeCommandEncoder> enc;
     NSMutableArray<id<MTLBuffer>> *deferred_frees;
     NSMutableDictionary<NSString *, TBMpsGemmPlan *> *gemm_plans;
+    NSMutableDictionary<NSString *, TBMpsSdpaPlan *> *sdpa_plans;
 }
 @end
 
@@ -169,6 +185,7 @@ int32_t tb_metal_open(uint64_t *out_ctx, uint8_t *name_buf, size_t name_cap, uin
         c->enc = nil;
         c->deferred_frees = [NSMutableArray new];
         c->gemm_plans = [NSMutableDictionary new];
+        c->sdpa_plans = [NSMutableDictionary new];
 
         for (uint32_t i = 0; i < TB_NUM_KERNELS; ++i) {
             NSString *kname = [NSString stringWithUTF8String:tb_kernel_names[i]];
@@ -207,6 +224,8 @@ void tb_metal_close(uint64_t ctx) {
         for (uint32_t i = 0; i < TB_NUM_KERNELS; ++i) c->psos[i] = nil;
         [c->gemm_plans removeAllObjects];
         c->gemm_plans = nil;
+        [c->sdpa_plans removeAllObjects];
+        c->sdpa_plans = nil;
         c->lib = nil;
         c->queue = nil;
         c->dev = nil;
@@ -382,6 +401,55 @@ int32_t tb_metal_bf16_gemm(uint64_t ctx, uint64_t a, uint64_t b, uint64_t c_buf,
                                        feeds:@{ plan->tA: dA, plan->tB: dB }
                             targetOperations:nil
                            resultsDictionary:@{ plan->tC: dC }
+                         executionDescriptor:nil];
+        return 0;
+    }
+}
+
+int32_t tb_metal_sdpa_gqa_bf16(uint64_t ctx, uint64_t q_buf, uint64_t k_buf, uint64_t v_buf,
+                               uint64_t m_buf, uint64_t o_buf,
+                               uint32_t nkvh, uint32_t group, uint32_t seq, uint32_t hd) {
+    if (nkvh == 0 || group == 0 || seq == 0 || hd == 0) return 0;
+    @autoreleasepool {
+        TBMetalCtx *c = as_ctx(ctx);
+        end_enc(c);
+        ensure_cb(c);
+        NSString *key = [NSString stringWithFormat:@"%u_%u_%u_%u", nkvh, group, seq, hd];
+        TBMpsSdpaPlan *plan = c->sdpa_plans[key];
+        if (!plan) {
+            MPSGraph *g = [MPSGraph new];
+            MPSGraphTensor *tQ = [g placeholderWithShape:@[@(nkvh), @(group), @(seq), @(hd)] dataType:MPSDataTypeBFloat16 name:@"Q"];
+            MPSGraphTensor *tK = [g placeholderWithShape:@[@(nkvh), @(1), @(seq), @(hd)] dataType:MPSDataTypeBFloat16 name:@"K"];
+            MPSGraphTensor *tV = [g placeholderWithShape:@[@(nkvh), @(1), @(seq), @(hd)] dataType:MPSDataTypeBFloat16 name:@"V"];
+            MPSGraphTensor *tM = [g placeholderWithShape:@[@(1), @(1), @(1), @(seq)] dataType:MPSDataTypeBFloat16 name:@"M"];
+            float scale = 1.0f / sqrtf((float)hd);
+            MPSGraphTensor *prod = [g scaledDotProductAttentionWithQueryTensor:tQ
+                                                                     keyTensor:tK
+                                                                   valueTensor:tV
+                                                                    maskTensor:tM
+                                                                         scale:scale
+                                                                          name:@"sdpa"];
+            MPSGraphTensor *tO = (prod.dataType == MPSDataTypeFloat32)
+                ? prod
+                : [g castTensor:prod toType:MPSDataTypeFloat32 name:@"Of32"];
+            plan = [TBMpsSdpaPlan new];
+            plan->graph = g;
+            plan->tQ = tQ;
+            plan->tK = tK;
+            plan->tV = tV;
+            plan->tM = tM;
+            plan->tO = tO;
+            c->sdpa_plans[key] = plan;
+        }
+        MPSGraphTensorData *dQ = [[MPSGraphTensorData alloc] initWithMTLBuffer:as_buf(q_buf) shape:@[@(nkvh), @(group), @(seq), @(hd)] dataType:MPSDataTypeBFloat16];
+        MPSGraphTensorData *dK = [[MPSGraphTensorData alloc] initWithMTLBuffer:as_buf(k_buf) shape:@[@(nkvh), @(1), @(seq), @(hd)] dataType:MPSDataTypeBFloat16];
+        MPSGraphTensorData *dV = [[MPSGraphTensorData alloc] initWithMTLBuffer:as_buf(v_buf) shape:@[@(nkvh), @(1), @(seq), @(hd)] dataType:MPSDataTypeBFloat16];
+        MPSGraphTensorData *dM = [[MPSGraphTensorData alloc] initWithMTLBuffer:as_buf(m_buf) shape:@[@(1), @(1), @(1), @(seq)] dataType:MPSDataTypeBFloat16];
+        MPSGraphTensorData *dO = [[MPSGraphTensorData alloc] initWithMTLBuffer:as_buf(o_buf) shape:@[@(nkvh), @(group), @(seq), @(hd)] dataType:MPSDataTypeFloat32];
+        [plan->graph encodeToCommandBuffer:c->cb
+                                       feeds:@{ plan->tQ: dQ, plan->tK: dK, plan->tV: dV, plan->tM: dM }
+                            targetOperations:nil
+                           resultsDictionary:@{ plan->tO: dO }
                          executionDescriptor:nil];
         return 0;
     }

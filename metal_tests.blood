@@ -361,7 +361,7 @@ test "metal parity simdgroup BF16/FP8, LoRA, softmax, cached rms_norm, and seq=2
     }
 }
 
-priv fn run_mpsgraph_fast_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>, bool) needs { tensor.TensorBackend } fails { tensor.TensorError } {
+priv fn run_mpsgraph_fast_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, bool) needs { tensor.TensorBackend } fails { tensor.TensorError } {
     let m: u64 = 64
     let k: u64 = 128
     let n: u64 = 96
@@ -386,6 +386,23 @@ priv fn run_mpsgraph_fast_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>, bool) needs 
     let out_bf = tensor.TensorBackend.download_f32(bo_bf, m * n)?
     let out_f8 = tensor.TensorBackend.download_f32(bo_f8, m * n)?
 
+    // Rectangular non-multiple-of-32 FP8 shape to verify edge tiles in f8_e4m3_to_bf16_transpose.
+    let m2: u64 = 45
+    let k2: u64 = 70
+    let n2: u64 = 50
+    let x2 = tensor.randn_seeded(m2 * k2, 411)
+    let w2_fp8 = Vec.with_capacity(n2 * k2)
+    for i in 0..(n2 * k2) {
+        let sign: u8 = if (i % 3) == 0 { 0x80 } else { 0x00 }
+        let mag: u8 = ((i * 5 + 9) % 52).to_u8()
+        w2_fp8.push(sign | mag)
+    }
+    let spec_fp8_r = tensor.WeightSpec { key: "mp_fp8_r", dtype: .F8E4M3, out_features: n2, in_features: k2, scale: 0.0625 }
+    let bx2 = tensor.TensorBackend.upload_f32(x2)?
+    let bo2 = tensor.TensorBackend.alloc_f32(m2 * n2)?
+    tensor.TensorBackend.linear_buf(bx2, m2, k2, spec_fp8_r, w2_fp8, .None, .None, bo2)?
+    let out_f8_r = tensor.TensorBackend.download_f32(bo2, m2 * n2)?
+
     let seq: u64 = 96
     let nh: u64 = 8
     let nkvh: u64 = 2
@@ -408,7 +425,7 @@ priv fn run_mpsgraph_fast_suite() -> (Vec<f32>, Vec<f32>, Vec<f32>, bool) needs 
     let out_attn = tensor.TensorBackend.download_f32(bo, seq * nh * 128)?
 
     tensor.TensorBackend.clear_cache()
-    (out_bf, out_f8, out_attn, preloaded)
+    (out_bf, out_f8, out_f8_r, out_attn, preloaded)
 }
 
 test "metal parity MPSGraph BF16/FP8 linear and GQA attention vs CpuRef" {
@@ -416,20 +433,21 @@ test "metal parity MPSGraph BF16/FP8 linear and GQA attention vs CpuRef" {
         if tensor.platform_os() != tensor.OS_MACOS { return }
         let cpu_store = tensor.CpuStore.new()
         defer tensor.CpuStore.release(move cpu_store)
-        let r: (Vec<f32>, Vec<f32>, Vec<f32>, bool) = provide { tensor.CpuRef(cpu_store) } {
+        let r: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, bool) = provide { tensor.CpuRef(cpu_store) } {
             run_mpsgraph_fast_suite()?
         }
 
         let ctx = tensor.MetalContext.open()?
         let cache = tensor.MetalContext.new_cache()
         defer ctx.close(move cache)
-        let g: (Vec<f32>, Vec<f32>, Vec<f32>, bool) = provide { tensor.MetalBackend(ctx, cache) } {
+        let g: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, bool) = provide { tensor.MetalBackend(ctx, cache) } {
             run_mpsgraph_fast_suite()?
         }
-        assert !r.3
-        assert g.3
+        assert !r.4
+        assert g.4
         assert max_abs_diff(r.0, g.0) < 0.08
         assert max_abs_diff(r.1, g.1) < 0.08
-        assert max_abs_diff(r.2, g.2) < 0.02
+        assert max_abs_diff(r.2, g.2) < 0.08
+        assert max_abs_diff(r.3, g.3) < 5e-3
     }
 }

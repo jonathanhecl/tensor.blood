@@ -27,6 +27,7 @@ pub shareable extern service MetalFfi {
     fn sync(ctx: u64) -> i32 = "tb_metal_sync";
     fn sgemm_nt(ctx: u64, a: u64, b: u64, c: u64, m: u32, n: u32, k: u32, alpha: f32, beta: f32) -> i32 = "tb_metal_sgemm_nt";
     fn bf16_gemm(ctx: u64, a: u64, b: u64, c: u64, m: u32, n: u32, k: u32, trans_r: u32) -> i32 = "tb_metal_bf16_gemm";
+    fn sdpa_gqa_bf16(ctx: u64, q: u64, k: u64, v: u64, m: u64, o: u64, nkvh: u32, group: u32, seq: u32, hd: u32) -> i32 = "tb_metal_sdpa_gqa_bf16";
     fn dispatch(
         ctx: u64,
         kernel_id: u32,
@@ -63,10 +64,11 @@ const K_IM2COL: u32 = 17
 const K_COL_OUT: u32 = 18
 const K_CHW_TO_HWC: u32 = 19
 const K_UPSAMPLE_2X: u32 = 20
-const K_PACK_Q_GROUP_BF16: u32 = 21
-const K_PACK_KV_HEAD_BF16: u32 = 22
-const K_MASKED_SOFTMAX_BF16: u32 = 23
-const K_UNPACK_O_GROUP_GATE: u32 = 24
+const K_PACK_SDPA_Q_BF16: u32 = 21
+const K_PACK_SDPA_KV_BF16: u32 = 22
+const K_BUILD_SDPA_MASK_BF16: u32 = 23
+const K_UNPACK_SDPA_GATE_F32: u32 = 24
+const K_F8_TO_BF16_TRANS: u32 = 25
 
 /// Returns the compile-time OS kind (`OS_LINUX`, `OS_MACOS`, or `OS_WINDOWS`).
 pub fn platform_os() -> i32 needs { MetalFfi } {
@@ -93,7 +95,6 @@ pub struct MetalCache {
     scratch_attn_q: MetalBuf,
     scratch_attn_k: MetalBuf,
     scratch_attn_v: MetalBuf,
-    scratch_attn_s: MetalBuf,
     scratch_attn_p: MetalBuf,
     scratch_attn_o: MetalBuf,
     last_x_bf16_ptr: u64,
@@ -116,7 +117,6 @@ priv fn MetalCache.new() -> MetalCache {
         scratch_attn_q: MetalBuf { ptr: 0, bytes: 0 },
         scratch_attn_k: MetalBuf { ptr: 0, bytes: 0 },
         scratch_attn_v: MetalBuf { ptr: 0, bytes: 0 },
-        scratch_attn_s: MetalBuf { ptr: 0, bytes: 0 },
         scratch_attn_p: MetalBuf { ptr: 0, bytes: 0 },
         scratch_attn_o: MetalBuf { ptr: 0, bytes: 0 },
         last_x_bf16_ptr: 0,
@@ -198,7 +198,6 @@ priv fn MetalContext.free_weight_bias_caches(ctx: MetalContext, mut c: MetalCach
     if c.scratch_attn_q.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_q.ptr); c.scratch_attn_q = MetalBuf { ptr: 0, bytes: 0 } }
     if c.scratch_attn_k.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_k.ptr); c.scratch_attn_k = MetalBuf { ptr: 0, bytes: 0 } }
     if c.scratch_attn_v.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_v.ptr); c.scratch_attn_v = MetalBuf { ptr: 0, bytes: 0 } }
-    if c.scratch_attn_s.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_s.ptr); c.scratch_attn_s = MetalBuf { ptr: 0, bytes: 0 } }
     if c.scratch_attn_p.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_p.ptr); c.scratch_attn_p = MetalBuf { ptr: 0, bytes: 0 } }
     if c.scratch_attn_o.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_o.ptr); c.scratch_attn_o = MetalBuf { ptr: 0, bytes: 0 } }
     metal_invalidate_x_bf16(mut c)
@@ -217,7 +216,6 @@ pub fn MetalContext.close(ctx: MetalContext, move cache: std.sync.Shared<std.syn
     if c.scratch_attn_q.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_q.ptr) }
     if c.scratch_attn_k.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_k.ptr) }
     if c.scratch_attn_v.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_v.ptr) }
-    if c.scratch_attn_s.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_s.ptr) }
     if c.scratch_attn_p.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_p.ptr) }
     if c.scratch_attn_o.ptr != 0 { MetalFfi.free_buf(ctx.raw, c.scratch_attn_o.ptr) }
     if c.dummy_u8 != 0 { MetalFfi.free_buf(ctx.raw, c.dummy_u8) }
@@ -342,22 +340,31 @@ priv fn MetalContext.run_linear_ptrs(
                 c.last_x_bf16_ptr = x_ptr
                 c.last_x_bf16_numel = x_numel
             }
+            let use_mpsgraph = alpha == 1.0 && beta == 0.0 && m >= 32 && n >= 32 && k >= 32
+            let trans_r: u32 = if use_mpsgraph && w_dtype == .F8E4M3 { 0u32 } else { 1u32 }
             let b_bf16_ptr: u64 = if w_dtype == .BF16 {
                 w_ptr
             } else {
                 let w_numel = n * k
                 let sw = ctx.ensure_scratch(c.scratch_w_bf16, w_numel * 2)?
                 c.scratch_w_bf16 = sw
-                let gx_w = (((w_numel + 3) / 4 + 255) / 256).to_u32()
                 let bufs_w: [u64; 2] = [w_ptr, c.scratch_w_bf16.ptr]
-                let p_w: [u32; 2] = [w_numel.to_u32(), w_scale.to_bits()]
-                check_mtl("f8_e4m3_to_bf16", MetalFfi.dispatch(ctx.raw, K_F8_TO_BF16, gx_w, 1, 1, 256, 1, 1, bufs_w, p_w))?
+                if trans_r == 0u32 {
+                    let gx_t = ((k + 31) / 32).to_u32()
+                    let gy_t = ((n + 31) / 32).to_u32()
+                    let p_t: [u32; 3] = [n.to_u32(), k.to_u32(), w_scale.to_bits()]
+                    check_mtl("f8_e4m3_to_bf16_transpose", MetalFfi.dispatch(ctx.raw, K_F8_TO_BF16_TRANS, gx_t, gy_t, 1, 256, 1, 1, bufs_w, p_t))?
+                } else {
+                    let gx_w = (((w_numel + 3) / 4 + 255) / 256).to_u32()
+                    let p_w: [u32; 2] = [w_numel.to_u32(), w_scale.to_bits()]
+                    check_mtl("f8_e4m3_to_bf16", MetalFfi.dispatch(ctx.raw, K_F8_TO_BF16, gx_w, 1, 1, 256, 1, 1, bufs_w, p_w))?
+                }
                 c.scratch_w_bf16.ptr
             }
-            if alpha == 1.0 && beta == 0.0 && m >= 32 && n >= 32 && k >= 32 {
+            if use_mpsgraph {
                 check_mtl(
                     "mpsgraph bf16_gemm",
-                    MetalFfi.bf16_gemm(ctx.raw, c.scratch_x_bf16.ptr, b_bf16_ptr, out_ptr, m.to_u32(), n.to_u32(), k.to_u32(), 1u32),
+                    MetalFfi.bf16_gemm(ctx.raw, c.scratch_x_bf16.ptr, b_bf16_ptr, out_ptr, m.to_u32(), n.to_u32(), k.to_u32(), trans_r),
                 )?
             } else {
                 let gx = ((n + 31) / 32).to_u32()
@@ -402,74 +409,49 @@ priv fn MetalContext.run_attention_gqa_128_mps(
     out_ptr: u64,
 ) needs { MetalFfi } fails { TensorError } {
     let group = n_heads / n_kv_heads
-    let sub_g: u64 = if (group % 4) == 0 && 4 * seq_len * seq_len * 4 <= 360_000_000 {
-        4
-    } else if (group % 2) == 0 && 2 * seq_len * seq_len * 4 <= 360_000_000 {
-        2
-    } else {
-        1
-    }
-    let sq = ctx.ensure_scratch(c.scratch_attn_q, sub_g * seq_len * 128 * 2)?
+    let sq = ctx.ensure_scratch(c.scratch_attn_q, n_heads * seq_len * 128 * 2)?
     c.scratch_attn_q = sq
-    let sk = ctx.ensure_scratch(c.scratch_attn_k, seq_len * 128 * 2)?
+    let sk = ctx.ensure_scratch(c.scratch_attn_k, n_kv_heads * seq_len * 128 * 2)?
     c.scratch_attn_k = sk
-    let sv = ctx.ensure_scratch(c.scratch_attn_v, seq_len * 128 * 2)?
+    let sv = ctx.ensure_scratch(c.scratch_attn_v, n_kv_heads * seq_len * 128 * 2)?
     c.scratch_attn_v = sv
-    let ss = ctx.ensure_scratch(c.scratch_attn_s, sub_g * seq_len * seq_len * 4)?
-    c.scratch_attn_s = ss
-    let sp = ctx.ensure_scratch(c.scratch_attn_p, sub_g * seq_len * seq_len * 2)?
+    let sp = ctx.ensure_scratch(c.scratch_attn_p, seq_len * 2)?
     c.scratch_attn_p = sp
-    let so = ctx.ensure_scratch(c.scratch_attn_o, sub_g * seq_len * 128 * 4)?
+    let so = ctx.ensure_scratch(c.scratch_attn_o, n_heads * seq_len * 128 * 4)?
     c.scratch_attn_o = so
 
     let seq_u = seq_len.to_u32()
     let nh_u = n_heads.to_u32()
     let nkvh_u = n_kv_heads.to_u32()
-    let gx_kv = ((seq_len * 32 + 255) / 256).to_u32()
-    let scale_bits = 0.0883883476f32.to_bits()
+    let grp_u = group.to_u32()
+    let gx_q = ((n_heads * seq_len * 32 + 255) / 256).to_u32()
+    let gx_kv = ((n_kv_heads * seq_len * 32 + 255) / 256).to_u32()
+    let gx_m = ((seq_len + 255) / 256).to_u32()
 
-    for kvh in 0..n_kv_heads {
-        let kvh_u = kvh.to_u32()
-        let pk_bufs: [u64; 2] = [k_ptr, c.scratch_attn_k.ptr]
-        let pk_p: [u32; 3] = [seq_u, nkvh_u, kvh_u]
-        check_mtl("pack_kv_head_bf16(K)", MetalFfi.dispatch(ctx.raw, K_PACK_KV_HEAD_BF16, gx_kv, 1, 1, 256, 1, 1, pk_bufs, pk_p))?
-        let pv_bufs: [u64; 2] = [v_ptr, c.scratch_attn_v.ptr]
-        check_mtl("pack_kv_head_bf16(V)", MetalFfi.dispatch(ctx.raw, K_PACK_KV_HEAD_BF16, gx_kv, 1, 1, 256, 1, 1, pv_bufs, pk_p))?
+    let pq_bufs: [u64; 2] = [q_ptr, c.scratch_attn_q.ptr]
+    let pq_p: [u32; 2] = [seq_u, nh_u]
+    check_mtl("pack_sdpa_q_bf16", MetalFfi.dispatch(ctx.raw, K_PACK_SDPA_Q_BF16, gx_q, 1, 1, 256, 1, 1, pq_bufs, pq_p))?
 
-        let g0: u64 = 0
-        while g0 < group {
-            let cur_g = if g0 + sub_g <= group { sub_g } else { group - g0 }
-            let cur_m = cur_g * seq_len
-            let cur_m_u = cur_m.to_u32()
-            let cur_g_u = cur_g.to_u32()
-            let h0_u = (kvh * group + g0).to_u32()
-            let gx_q = ((cur_m * 32 + 255) / 256).to_u32()
+    let pk_bufs: [u64; 2] = [k_ptr, c.scratch_attn_k.ptr]
+    let pkv_p: [u32; 2] = [seq_u, nkvh_u]
+    check_mtl("pack_sdpa_kv_bf16(K)", MetalFfi.dispatch(ctx.raw, K_PACK_SDPA_KV_BF16, gx_kv, 1, 1, 256, 1, 1, pk_bufs, pkv_p))?
 
-            let pq_bufs: [u64; 2] = [q_ptr, c.scratch_attn_q.ptr]
-            let pq_p: [u32; 4] = [seq_u, nh_u, h0_u, cur_g_u]
-            check_mtl("pack_q_group_bf16", MetalFfi.dispatch(ctx.raw, K_PACK_Q_GROUP_BF16, gx_q, 1, 1, 256, 1, 1, pq_bufs, pq_p))?
+    let pv_bufs: [u64; 2] = [v_ptr, c.scratch_attn_v.ptr]
+    check_mtl("pack_sdpa_kv_bf16(V)", MetalFfi.dispatch(ctx.raw, K_PACK_SDPA_KV_BF16, gx_kv, 1, 1, 256, 1, 1, pv_bufs, pkv_p))?
 
-            check_mtl(
-                "mpsgraph attn_QK",
-                MetalFfi.bf16_gemm(ctx.raw, c.scratch_attn_q.ptr, c.scratch_attn_k.ptr, c.scratch_attn_s.ptr, cur_m_u, seq_u, 128u32, 1u32),
-            )?
+    let pm_bufs: [u64; 2] = [m_ptr, c.scratch_attn_p.ptr]
+    let pm_p: [u32; 2] = [seq_u, has_mask]
+    check_mtl("build_sdpa_mask_bf16", MetalFfi.dispatch(ctx.raw, K_BUILD_SDPA_MASK_BF16, gx_m, 1, 1, 256, 1, 1, pm_bufs, pm_p))?
 
-            let sm_bufs: [u64; 3] = [c.scratch_attn_s.ptr, m_ptr, c.scratch_attn_p.ptr]
-            let sm_p: [u32; 4] = [cur_m_u, seq_u, has_mask, scale_bits]
-            check_mtl("masked_softmax_to_bf16", MetalFfi.dispatch(ctx.raw, K_MASKED_SOFTMAX_BF16, cur_m_u, 1, 1, 256, 1, 1, sm_bufs, sm_p))?
+    check_mtl(
+        "mpsgraph sdpa_gqa_bf16",
+        MetalFfi.sdpa_gqa_bf16(ctx.raw, c.scratch_attn_q.ptr, c.scratch_attn_k.ptr, c.scratch_attn_v.ptr, c.scratch_attn_p.ptr, c.scratch_attn_o.ptr, nkvh_u, grp_u, seq_u, 128u32),
+    )?
 
-            check_mtl(
-                "mpsgraph attn_PV",
-                MetalFfi.bf16_gemm(ctx.raw, c.scratch_attn_p.ptr, c.scratch_attn_v.ptr, c.scratch_attn_o.ptr, cur_m_u, 128u32, seq_u, 0u32),
-            )?
+    let uo_bufs: [u64; 4] = [c.scratch_attn_o.ptr, m_ptr, g_ptr, out_ptr]
+    let uo_p: [u32; 4] = [seq_u, nh_u, has_mask, has_gate]
+    check_mtl("unpack_sdpa_gate_f32", MetalFfi.dispatch(ctx.raw, K_UNPACK_SDPA_GATE_F32, gx_q, 1, 1, 256, 1, 1, uo_bufs, uo_p))?
 
-            let uo_bufs: [u64; 3] = [c.scratch_attn_o.ptr, g_ptr, out_ptr]
-            let uo_p: [u32; 5] = [seq_u, nh_u, h0_u, cur_g_u, has_gate]
-            check_mtl("unpack_o_group_gate_f32", MetalFfi.dispatch(ctx.raw, K_UNPACK_O_GROUP_GATE, gx_q, 1, 1, 256, 1, 1, uo_bufs, uo_p))?
-
-            g0 += cur_g
-        }
-    }
     metal_invalidate_x_bf16(mut c)
 }
 
